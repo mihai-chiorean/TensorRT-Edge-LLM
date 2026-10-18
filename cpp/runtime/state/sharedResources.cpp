@@ -197,6 +197,9 @@ std::unique_ptr<SharedResources> SharedResources::createForLLM(
         /*.numPages=*/cfg.kvPoolPages,
         /*.numSwaPages=*/cfg.numSwaPages,
         /*.useBoundedSwaKVCache=*/cfg.usesBoundedSwaKVCache(),
+        /*.maxAppendTokens=*/1,
+        /*.publicationLag=*/0,
+        /*.kvSharingDonors=*/cfg.kvSharingDonors,
     };
     rt::RecurrentCommitPolicy::Config recurrentCfg{
         /*.numRecurrentLayers=*/cfg.numLinearAttnLayers,
@@ -302,6 +305,7 @@ std::unique_ptr<SharedResources> SharedResources::createForSpecDecode(Deployment
             /*.useBoundedSwaKVCache=*/bundle.base.usesBoundedSwaKVCache(),
             /*.maxAppendTokens=*/bundle.base.maxSpecVerifyTokens,
             /*.publicationLag=*/bundle.base.maxSpecVerifyTokens,
+            /*.kvSharingDonors=*/bundle.base.kvSharingDonors,
         };
         rt::RecurrentCommitPolicy::Config recurrentCfg{
             /*.numRecurrentLayers=*/bundle.base.numLinearAttnLayers,
