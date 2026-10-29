@@ -1190,6 +1190,13 @@ void TalkerRunner::loadTextEmbeddingTable(std::string const& weightsDir, cudaStr
     bool const loaded = safetensors::loadSafetensors(path, tensors, stream);
     ELLM_CHECK(loaded, "Failed to load text embedding from: " + path.string());
     ELLM_CHECK(!tensors.empty(), "text embedding file is empty");
+    if (mTextEmbedFromBackbone)
+    {
+        ELLM_CHECK(tensors.size() == 1 && tensors[0].getName() == "embedding"
+                && tensors[0].getDataType() == trt_edgellm::DataType::kHALF,
+            "Qwen3-Omni Talker requires a dense FP16 thinker embedding sidecar; quantized thinker embeddings "
+            "are not supported");
+    }
     ELLM_CHECK(tensors[0].getShape().getNumDims() == 2, "text embedding tensor should be 2D [vocabSize, hiddenSize]");
     mTextEmbeddingTable = std::move(tensors[0]);
 }
