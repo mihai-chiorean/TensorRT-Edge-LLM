@@ -113,6 +113,7 @@ public:
     MOCK_METHOD(bool, hasIOTensor, (char const* name), (const, override));
     MOCK_METHOD(trt_edgellm::DataType, getBindingDataType, (char const* name), (const, override));
     MOCK_METHOD(std::optional<rt::Coords>, declaredShape, (char const* name), (const, override));
+    MOCK_METHOD(std::optional<rt::Coords>, maxInputShape, (char const* name, int32_t profileIndex), (const, override));
     MOCK_METHOD(bool, dedicateCompactContext, (int32_t profileIndex, cudaStream_t stream), (override));
 };
 
