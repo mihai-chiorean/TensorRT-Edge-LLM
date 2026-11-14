@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include "runtime/config/inferenceDims.h"
 #include "runtime/exec/tensorMap.h"
+#include "runtime/exec/tensorRegistry.h"
 #include <NvInferRuntime.h>
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +58,7 @@ struct MapBinding
     bool valid{false};
     uintptr_t address{0};
     nvinfer1::Dims dims{};
+    Tensor* tensor{nullptr}; //!< TensorMap entry resolved for the generation in MapBindingCache
 };
 
 /*!
@@ -106,6 +109,12 @@ public:
      */
     bool apply(TensorMap const& map, BindingTarget& target);
 
+    //! @brief Whether the last apply() called any setter.
+    bool lastApplyChanged() const noexcept
+    {
+        return mLastApplyChanged;
+    }
+
     /*!
      * @brief Cached address and dims for the map binding at I/O position @p ioIndex.
      *
@@ -121,12 +130,69 @@ public:
         return mLastFailedBinding;
     }
 
+    //! @brief Applied map bindings, in engine I/O order of the map-bound positions.
+    std::vector<MapBinding> const& bindings() const noexcept
+    {
+        return mMapBindings;
+    }
+
+    //! @brief Position in bindings() of I/O index @p ioIndex, or -1 when registry-bound.
+    int32_t mapIndex(int32_t ioIndex) const noexcept
+    {
+        size_t const index = static_cast<size_t>(ioIndex);
+        return index < mMapBindingIndex.size() ? mMapBindingIndex[index] : -1;
+    }
+
 private:
     char const* mLastFailedBinding{nullptr};
+    bool mLastApplyChanged{false};
+    //! TensorMap and generation the cached Tensor pointers were resolved against.
+    TensorMap const* mResolvedMap{nullptr};
+    uint64_t mResolvedGeneration{0};
     std::vector<MapBinding> mMapBindings;
     //! Per I/O index: position in mMapBindings, or -1 for a registry-bound tensor.
     std::vector<int32_t> mMapBindingIndex;
 };
+
+//! What bindRegistryCached() last applied to a target, per expanded registry spec, so unchanged
+//! bindings skip the setters. Owned by the caller next to the context it describes.
+struct RegistryBindingCache
+{
+    struct Entry
+    {
+        Tensor* tensor{nullptr};
+        uintptr_t address{0};
+        nvinfer1::Dims dims{};
+        bool valid{false};
+    };
+    std::vector<Entry> entries;
+    TensorMap const* map{nullptr}; //!< TensorMap and generation the tensor pointers came from
+    uint64_t generation{0};
+
+    void invalidate() noexcept
+    {
+        entries.clear();
+        map = nullptr;
+    }
+};
+
+/*!
+ * @brief Bind all tensors of @p registry through @p target, calling a setter only for bindings
+ * whose address or resolved input shape differs from @p cache.
+ *
+ * Resolves symbolic shapes from @p inferenceDims; inputs get setTensorAddress and
+ * setInputShape, outputs setTensorAddress.
+ *
+ * @param registry Registry whose expanded specs are bound
+ * @param target Binding surface (the TRT execution context in production)
+ * @param tensorMap Name-to-tensor mapping
+ * @param inferenceDims Current symbolic dimension values
+ * @param cache What the previous call applied to the same target
+ * @param[out] changed True if any setter was called
+ * @return True if all tensors were bound successfully
+ */
+bool bindRegistryCached(TensorRegistry const& registry, BindingTarget& target, TensorMap const& tensorMap,
+    InferenceDims const& inferenceDims, RegistryBindingCache& cache, bool& changed);
 
 } // namespace rt
 } // namespace trt_edgellm

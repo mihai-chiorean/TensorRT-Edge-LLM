@@ -190,42 +190,6 @@ private:
     nvinfer1::ICudaEngine const& mEngine;
 };
 
-//! Set the address of every registry tensor on @p ctx, and the shape of every registry input.
-bool bindRegistry(TensorRegistry const& registry, nvinfer1::IExecutionContext* ctx, TensorMap const& tensorMap,
-    InferenceDims const& inferenceDims)
-{
-    bool success = true;
-    for (auto const& spec : registry.allExpandedSpecs())
-    {
-        Tensor* tensor = tensorMap.get(spec.name);
-        if (!tensor)
-        {
-            LOG_ERROR("tensor '%s' not in tensorMap", spec.name.c_str());
-            success = false;
-            continue;
-        }
-        if (!ctx->setTensorAddress(spec.name.c_str(), tensor->rawPointer()))
-        {
-            LOG_ERROR("setTensorAddress failed for '%s'", spec.name.c_str());
-            success = false;
-            continue;
-        }
-        if (spec.io == TensorIO::kInput)
-        {
-            // Resolve the input shape from symbolic dimensions. This is necessary
-            // because some tensors (e.g. KV cache) are allocated at maxBatchSize
-            // but need their input shape set to activeBatchSize for TRT execution.
-            // Tensors with all-fixed shapes are returned as-is.
-            nvinfer1::Dims const dims = toTrtDims(registry.resolveShape(spec.shape, inferenceDims));
-            if (!ctx->setInputShape(spec.name.c_str(), dims))
-            {
-                LOG_ERROR("setInputShape failed for '%s'", spec.name.c_str());
-                success = false;
-            }
-        }
-    }
-    return success;
-}
 } // namespace
 
 //! TRT-backed EngineExecutor: owns an IRuntime, ICudaEngine, and IExecutionContext plus the CUDA-graph cache.
@@ -331,6 +295,31 @@ private:
 
     //! Build a full snapshot of the current binding state.
     BindingSnapshot snapshotBindings() const;
+
+    //! snapshotBindings() into @p out, reusing its storage (the per-step path allocates nothing).
+    void snapshotBindingsInto(BindingSnapshot& out) const;
+
+    //! Binding state execute() reuses between steps, one per execution context.
+    struct StepBindingState
+    {
+        RegistryBindingCache registryCache;
+        BindingSnapshot snapshot;
+        size_t key{0};
+        //! False only while the context's bindings are exactly those snapshot/key describe:
+        //! prepare() sets it when any setter ran (or the profile changed), execute() clears it.
+        bool dirty{true};
+        //! Graph whose snapshot matched this snapshot since the bindings last changed.
+        cudaGraphExec_t verifiedExec{nullptr};
+
+        void invalidate() noexcept
+        {
+            registryCache.invalidate();
+            dirty = true;
+            verifiedExec = nullptr;
+        }
+    };
+    StepBindingState mStepState;
+    StepBindingState mDedicatedStepState;
 
     //! Adapts the TRT execution context to MapBindingCache's BindingTarget seam.
     class ContextBindingTarget final : public BindingTarget
@@ -479,6 +468,7 @@ bool TrtEngineExecutor::ensureDedicatedContext(int32_t profileIndex, cudaStream_
     mDedicatedContext = std::move(context);
     mDedicatedProfileIndex = profileIndex;
     mDedicatedMapBindingCache.invalidateAll();
+    mDedicatedStepState.invalidate();
     return true;
 }
 
@@ -554,6 +544,7 @@ bool TrtEngineExecutor::prepare(
                 return false;
             }
             mMapBindingCache.invalidateAll();
+            mStepState.invalidate();
         }
         mCurrentProfileIndex = profileIndex;
     }
@@ -580,11 +571,18 @@ bool TrtEngineExecutor::prepare(
         mDedicatedMapBindingCache.initialize(names, isInputFlags, isMapBound);
     }
 
-    if (!bindRegistry(mRegistry, context, map, dims))
+    bool const onSharedContext = context == mContext.get();
+    MapBindingCache& cache = onSharedContext ? mMapBindingCache : mDedicatedMapBindingCache;
+    StepBindingState& state = onSharedContext ? mStepState : mDedicatedStepState;
+    ContextBindingTarget target(*context);
+    bool registryChanged = false;
+    if (!bindRegistryCached(mRegistry, target, map, dims, state.registryCache, registryChanged))
     {
+        state.dirty = true;
         LOG_ERROR("binding the registry tensors failed for profile %d", profileIndex);
         return false;
     }
+    state.dirty = state.dirty || registryChanged;
 
     // Bind any TensorMap entries not covered by the registry. Bindings persist across profile
     // switches and across execute() calls in TensorRT, so unchanged entries are skipped and a
@@ -594,9 +592,9 @@ bool TrtEngineExecutor::prepare(
     //
     // LoRA weights are model-dependent and populated into the TensorMap by
     // LoRAManager::refreshTensorMap() before prepare() is called.
-    MapBindingCache& cache = context == mContext.get() ? mMapBindingCache : mDedicatedMapBindingCache;
-    ContextBindingTarget target(*context);
-    if (!cache.apply(map, target))
+    bool const applied = cache.apply(map, target);
+    state.dirty = state.dirty || cache.lastApplyChanged() || !applied;
+    if (!applied)
     {
         char const* failed = cache.lastFailedBinding();
         LOG_ERROR(
@@ -616,10 +614,20 @@ bool TrtEngineExecutor::execute(cudaStream_t stream)
     AtomicGraphCounters* const counters = countersForActiveProfile();
     if (mGraphScopes.count({mActiveContext, mActiveProfileIndex}) != 0)
     {
-        BindingSnapshot const snapshot = snapshotBindings();
-        auto const it = mGraphs.find(graphKey(snapshot));
-        if (it != mGraphs.end() && snapshot == it->second.snapshot)
+        // Unchanged bindings since the last step: the snapshot and key still describe the context, and
+        // querying TensorRT for every binding (output shapes re-run shape inference) is skipped.
+        StepBindingState& state = mActiveContext == mContext.get() ? mStepState : mDedicatedStepState;
+        if (state.dirty)
         {
+            snapshotBindingsInto(state.snapshot);
+            state.key = graphKey(state.snapshot);
+            state.dirty = false;
+            state.verifiedExec = nullptr;
+        }
+        auto const it = mGraphs.find(state.key);
+        if (it != mGraphs.end() && (it->second.exec == state.verifiedExec || state.snapshot == it->second.snapshot))
+        {
+            state.verifiedExec = it->second.exec;
             cudaError_t const err = cudaGraphLaunch(it->second.exec, stream);
             if (err == cudaSuccess)
             {
@@ -655,6 +663,8 @@ bool TrtEngineExecutor::captureGraph(cudaStream_t stream)
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    mStepState.verifiedExec = nullptr;
+    mDedicatedStepState.verifiedExec = nullptr;
     auto result = captureTRTCudaGraph(mActiveContext, stream);
     if (!result.has_value())
     {
@@ -818,21 +828,30 @@ size_t TrtEngineExecutor::graphKey(BindingSnapshot const& snapshot) const
 EngineExecutor::BindingSnapshot TrtEngineExecutor::snapshotBindings() const
 {
     BindingSnapshot snap;
+    snapshotBindingsInto(snap);
+    return snap;
+}
+
+void TrtEngineExecutor::snapshotBindingsInto(BindingSnapshot& out) const
+{
     MapBindingCache const& cache = mActiveContext == mContext.get() ? mMapBindingCache : mDedicatedMapBindingCache;
     int32_t const numIO = mEngine->getNbIOTensors();
-    snap.bindings.reserve(numIO);
+    out.bindings.resize(static_cast<size_t>(numIO));
+    auto const& mapBindings = cache.bindings();
     for (int32_t i = 0; i < numIO; ++i)
     {
-        if (auto const cached = cache.cached(i))
+        auto& entry = out.bindings[static_cast<size_t>(i)];
+        int32_t const m = cache.mapIndex(i);
+        if (m >= 0 && mapBindings[static_cast<size_t>(m)].valid)
         {
-            snap.bindings.emplace_back(cached->first, toCoords(cached->second));
+            entry.first = mapBindings[static_cast<size_t>(m)].address;
+            entry.second = toCoords(mapBindings[static_cast<size_t>(m)].dims);
             continue;
         }
         char const* name = mEngine->getIOTensorName(i);
-        auto const addr = reinterpret_cast<uintptr_t>(mActiveContext->getTensorAddress(name));
-        snap.bindings.emplace_back(addr, toCoords(mActiveContext->getTensorShape(name)));
+        entry.first = reinterpret_cast<uintptr_t>(mActiveContext->getTensorAddress(name));
+        entry.second = toCoords(mActiveContext->getTensorShape(name));
     }
-    return snap;
 }
 
 std::unique_ptr<EngineExecutor> createTrtEngineExecutor(std::filesystem::path const& enginePath,
