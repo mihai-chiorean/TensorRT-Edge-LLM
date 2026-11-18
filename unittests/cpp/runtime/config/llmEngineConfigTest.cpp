@@ -3451,3 +3451,17 @@ TEST_F(LLMEngineConfigTest, DFlash2AcceptsCausalProposalAttentionAndLiLiCorrReje
         EXPECT_NE(std::string(err.what()).find("is_causal=false"), std::string::npos) << err.what();
     }
 }
+
+// A host-mapped token table gathers rows on the CPU, so only decoders that bring every embedded id to the host may
+// use it.
+TEST(HostMappedEmbeddingPolicyTest, NeedsADecoderThatEmbedsHostIds)
+{
+    EXPECT_TRUE(supportsHostMappedEmbeddingTables(SpecDecodeMode::kNONE, /*isDiffusionBackbone=*/false));
+    for (SpecDecodeMode const mode : {SpecDecodeMode::kEAGLE, SpecDecodeMode::kMTP, SpecDecodeMode::kGemma4MTP,
+             SpecDecodeMode::kDFlash, SpecDecodeMode::kJetSpec, SpecDecodeMode::kDSpark, SpecDecodeMode::kDomino})
+    {
+        EXPECT_FALSE(supportsHostMappedEmbeddingTables(mode, /*isDiffusionBackbone=*/false))
+            << specDecodeModeName(mode);
+    }
+    EXPECT_FALSE(supportsHostMappedEmbeddingTables(SpecDecodeMode::kNONE, /*isDiffusionBackbone=*/true));
+}

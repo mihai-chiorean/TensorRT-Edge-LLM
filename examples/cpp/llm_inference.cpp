@@ -119,6 +119,13 @@ void printUsage(char const* programName)
     std::cerr << "  --ple-residency           PLE storage policy: resident (default) or cached" << std::endl;
     std::cerr << "  --offload-embedding       Keep embedding artifact in pinned host memory (same CUDA lookup kernel)"
               << std::endl;
+    std::cerr
+        << "  --host-embedding-tables   Keep the token table mapped from embedding.safetensors (reclaimable pages)"
+        << std::endl;
+    std::cerr << "                            and upload each step's rows; token table only, PLE uses --ple-residency."
+              << std::endl;
+    std::cerr << "                            Vanilla decoding, single device; excludes --offload-embedding."
+              << std::endl;
     std::cerr << "  --ple-cache-slots          Cached PLE slots including zero; chosen at runtime initialization"
               << std::endl;
     std::cerr << "                            Distinct valid rows across each execution batch must fit in slots - 1."

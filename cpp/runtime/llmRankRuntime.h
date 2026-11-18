@@ -19,6 +19,7 @@
 
 #include "action/actionKvBatch.h"
 #include "action/alpamayo1ActionRunner.h"
+#include "common/checkMacros.h"
 #include "common/tensor.h"
 #include "multimodal/common/multimodalRunner.h"
 #include "profiling/metrics.h"
