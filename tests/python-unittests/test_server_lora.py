@@ -597,31 +597,7 @@ def test_lora_name_field_is_accepted_by_the_protocol():
 # ---------------------------------------------------------------------------
 
 
-def test_ifb_refuses_adapter_requests_at_build_time(tmp_path, _fake_runtime):
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
-    from fastapi.testclient import TestClient
-
-    from tensorrt_edgellm.server.api.app import create_app
-    from tensorrt_edgellm.server.runtime.engine_client import EngineClient
-
-    bundle = _engine_tree(tmp_path, max_lora_rank=16)
-    _adapter(bundle / "llm", "french", rank=8)
-    llm = LLM(model=str(bundle), cache_dir=str(tmp_path / "cache"))
-    # Under IFB the runtime is a RequestEngine; mark the deployment so the
-    # request-build refusal fires.
-    llm._engine = SimpleNamespace(
-        status=lambda: SimpleNamespace(serving=True, unavailable_reason=None))
-    client = TestClient(
-        create_app(EngineClient(llm),
-                   ApiConfig(served_model_name=SERVED_MODEL)))
-    response = client.post("/v1/chat/completions",
-                           json=_chat(lora_name="french"))
-    assert response.status_code == 400
-    assert "in-flight batching" in response.text
-
-
-def test_ifb_refuses_adapter_requests_from_the_engine_api(monkeypatch):
+def test_ifb_forwards_the_adapter_name_to_the_engine(monkeypatch):
     from tensorrt_edgellm.server.runtime import engine as engine_module
 
     class NativeValue:
@@ -651,11 +627,11 @@ def test_ifb_refuses_adapter_requests_from_the_engine_api(monkeypatch):
     llm._prepare_messages_for_runtime = lambda _messages: ([], [])
     monkeypatch.setattr(engine_module, "_load_audio_buffers",
                         lambda *_args: [])
-    with pytest.raises(ValueError, match="in-flight batching"):
-        llm._make_generation_request([{
-            "role": "user",
-            "content": "hello"
-        }], SamplingParams(lora_name="french"))
+    request = llm._make_generation_request([{
+        "role": "user",
+        "content": "hello"
+    }], SamplingParams(lora_name="french"))
+    assert request.lora_weights_name == "french"
 
 
 # ---------------------------------------------------------------------------

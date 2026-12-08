@@ -21,8 +21,7 @@ several residents with decode rows. A request enters through the same
 admission whether the session is empty or full; no request opens the session and no
 teardown between requests, so an empty session simply idles until the next submit. A
 request the session cannot serve is refused at `submit()` with `std::invalid_argument`
-and a message naming the alternative -- the same permanent-refusal semantics as
-per-request LoRA. There is deliberately no fallback plane: a workaround that keeps a
+and a message naming the alternative. There is deliberately no fallback plane: a workaround that keeps a
 feature "working" removes the pressure that gets its real implementation scheduled.
 
 ## Scheduling
@@ -536,7 +535,7 @@ refuse each request with a message naming the flag;
 | `onTokenGenerated` (token callback) | exclusive | The context holds one callback for the whole batch, so a callback-bearing request runs as the session's only resident; its first token reaches the callback from the context step like every later one. |
 | `generateAudio` (speech output) | **rejected** | Response state is assembled only by the blocking path. Use the blocking path. |
 | `pastTrajectory` (trajectory execution) | **rejected** | Trajectory execution carries blocking-path response state. Use the blocking path. |
-| Per-request LoRA (`loraWeightsName`) | **rejected** | Adapter weights are engine-wide today. |
+| Per-request LoRA (`loraWeightsName`) | batch-wide | One set of adapter weights is bound per step, so residents share one adapter (or none); a request naming another waits for the session to empty. |
 | More than one sequence per request | **rejected** | The engine batches across requests, not within one. |
 
 The legacy `saveSystemPromptKVCache` request field is retired: it is superseded by

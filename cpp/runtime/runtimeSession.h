@@ -184,9 +184,9 @@ public:
     //! @param cancelToken The request's cancellation bit, polled by the runtime before the
     //!        sequence's context step and at every step it takes part in; null when the caller
     //!        cancels through the stream channel only.
-    //! @throws std::invalid_argument for a request this session never serves (per-request LoRA,
-    //!         speech output, the legacy system-prompt capture, trajectory execution, more than one
-    //!         sequence). Nothing is modified.
+    //! @throws std::invalid_argument for a request this session never serves (speech output, the
+    //!         legacy system-prompt capture, trajectory execution, more than one sequence). Nothing
+    //!         is modified.
     //! @throws std::runtime_error when validation, templating, tokenization or the encoder
     //!         preprocess fails with the session's stream healthy, or when the prompt exceeds the KV
     //!         capacity or its uncached part exceeds the engine's input length (the
@@ -329,6 +329,9 @@ private:
         //! The decoder the batch runs: the deployment's speculative one unless the sampling selects the
         //! default decoder, exactly as the blocking path selects it for a request.
         DecodingStrategy* strategy{nullptr};
+        //! The LoRA adapter bound for the batch (empty: the base weights). One set of adapter weights
+        //! is bound per step, so every resident carries the same adapter.
+        std::string loraWeightsName{};
     };
 
     //! A sequence seated by admit() whose prompt has not completed. seat.row is its execution row

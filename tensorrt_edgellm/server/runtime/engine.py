@@ -729,8 +729,8 @@ def ifb_unsupported_reason(layout,
     refuses at construction with its own reason. A Qwen3-Omni
     bundle is not refused: its Thinker is a text runtime the engine serves,
     so the deployment runs text-only and the speech endpoints refuse per
-    request (``speech_available``). Request-level refusals (per-request LoRA,
-    speech output, trajectories) live in the engine's ``submit()``.
+    request (``speech_available``). Request-level refusals (speech output,
+    trajectories) live in the engine's ``submit()``.
     """
     if model_type == "qwen3_tts":
         return ("standalone TTS models are not supported under in-flight "
@@ -1881,12 +1881,9 @@ class LLM:
             self._rt, tool_config)
         request.parallel_tool_calls = tool_config.parallel_tool_calls
         request.disable_spec_decode = params.disable_spec_decode
-        # Under in-flight batching the engine refuses any request carrying a
-        # LoRA selector, so refuse at build time with a 400-class reason
-        # instead of surfacing the engine's throw as a 500.
-        if params.lora_name and getattr(self, "_engine", None) is not None:
-            raise ValueError(
-                "LoRA adapters are not supported under in-flight batching")
+        # Under in-flight batching the adapter is batch-wide: requests that
+        # name different adapters (or an adapter and none) wait for each
+        # other instead of sharing a step.
         request.lora_weights_name = params.lora_name or ""
         if getattr(self, "_spec_decode_type", "") == "gemma4_mtp":
             self._apply_gemma4_mtp_request_limits(request, params)
