@@ -516,7 +516,7 @@ TEST_F(RuntimeSessionTest, RefusesWhatItDoesNotServe)
 
     rt::LLMGenerationRequest lora = makeGreedyRequest("a", 2);
     lora.loraWeightsName = "adapter";
-    EXPECT_THROW(session->admit(lora, 2), std::invalid_argument);
+    EXPECT_THROW(session->admit(lora, 2), std::runtime_error) << "this deployment loads no adapters";
 
     rt::LLMGenerationRequest trajectory = makeGreedyRequest("a", 2);
     trajectory.requests.front().pastTrajectory.emplace();

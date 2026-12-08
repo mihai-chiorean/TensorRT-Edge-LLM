@@ -21,8 +21,7 @@ several residents with decode rows. A request enters through the same
 admission whether the session is empty or full; no request opens the session and no
 teardown between requests, so an empty session simply idles until the next submit. A
 request the session cannot serve is refused at `submit()` with `std::invalid_argument`
-and a message naming the alternative -- the same permanent-refusal semantics as
-per-request LoRA. There is deliberately no fallback plane: a workaround that keeps a
+and a message naming the alternative. There is deliberately no fallback plane: a workaround that keeps a
 feature "working" removes the pressure that gets its real implementation scheduled.
 
 ## Scheduling
@@ -539,7 +538,7 @@ before executors capture their KV geometry; runtime assembly rejects a mismatch.
 | Media under an active visual-token pruner | exclusive | Pruning gates on an empty base KV; a sequence seated beside residents would silently skip it. It runs a whole-prompt prefill with single-cohort steps even on a compact deployment. |
 | Nemotron-Omni video, compact deployment | exclusive | Its token layout comes from the encoder (EVS), so it cannot be laid out before its slot is reserved; it runs its encoder at admission and a whole-prompt prefill with single-cohort steps. Served like other media without compact execution. |
 | `pastTrajectory` (trajectory execution) | **rejected** | Trajectory execution carries blocking-path response state. Use the blocking path. |
-| Per-request LoRA (`loraWeightsName`) | **rejected** | Adapter weights are engine-wide today. |
+| Per-request LoRA (`loraWeightsName`) | batch-wide | One set of adapter weights is bound per step, so residents share one adapter (or none); a request naming another waits for the session to empty. |
 | More than one sequence per request | **rejected** | The engine batches across requests, not within one. |
 
 The legacy `saveSystemPromptKVCache` request field is retired: it is superseded by

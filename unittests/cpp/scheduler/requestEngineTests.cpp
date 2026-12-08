@@ -539,16 +539,12 @@ TEST(RequestEngineTests, RequestsRunOneAtATimeAndInOrder)
 
 TEST(RequestEngineTests, SubmitRejectsWhatIsNotServed)
 {
-    // Per-request LoRA and trajectory execution carry state only the runtime's
+    // Trajectory execution carries state only the runtime's
     // blocking-path assembly fills. The refusal is permanent, so it happens at submit with the
     // alternative named -- deliberately not a SubmitError, which means transient backpressure and
     // invites a retry -- rather than through a second control plane.
     FakeScript script;
     RequestEngine engine(fakeSessions(script), EngineConfig{});
-
-    LLMGenerationRequest withLora = makeRequest("hello");
-    withLora.loraWeightsName = "adapter-a";
-    EXPECT_THROW(engine.submit(std::move(withLora)), std::invalid_argument);
 
     LLMGenerationRequest trajectory = makeRequest("act");
     trajectory.requests.front().pastTrajectory = std::vector<PastTrajectoryPoint>{{0.0F, 0.0F, 0.0F}};
@@ -1394,6 +1390,9 @@ TEST(RequestEngineTests, IncompatibleHeadWaitsForEmptySession)
         {"incompatible thinking mode", [](LLMGenerationRequest& head) { head.enableThinking = true; },
             &EngineMetrics::stallsIncompatible},
         // An opt-out runs on the default decoder, never inside a speculative step.
+        // One set of adapter weights is bound per step.
+        {"another LoRA adapter", [](LLMGenerationRequest& head) { head.loraWeightsName = "adapter-a"; },
+            &EngineMetrics::stallsIncompatible},
         {"speculation opt-out", [](LLMGenerationRequest& head) { head.disableSpecDecode = true; },
             &EngineMetrics::stallsIncompatible},
         {"grammar-constrained",

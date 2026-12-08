@@ -137,7 +137,7 @@ bool RankRuntimeSession::open()
         /* mixedStepSupported = */ false});
     mContext.layerDebugger = LayerDebugger::fromEnv();
 
-    // Per-request LoRA is refused at admission, so the session runs the base weights for its life.
+    // The session opens on the base weights; latchBatchWide binds each fill's adapter.
     if (!mRuntime.selectLoraWeights(mContext.loraWeightsName))
     {
         return false;
@@ -234,8 +234,8 @@ RankRuntimeSession::BatchWideParameters RankRuntimeSession::batchWideParametersF
 {
     // The decoder is chosen for the request exactly as the blocking path chooses it; it serves the
     // whole batch, so it is batch-wide like the thinking mode and the proposal path.
-    return BatchWideParameters{
-        request.enableThinking, request.proposalSampling, &mRuntime.mDecoderRegistry->select(request)};
+    return BatchWideParameters{request.enableThinking, request.proposalSampling,
+        &mRuntime.mDecoderRegistry->select(request), request.loraWeightsName};
 }
 
 int32_t RankRuntimeSession::generateBudgetFor(
@@ -316,6 +316,18 @@ void RankRuntimeSession::latchBatchWide(BatchWideParameters const& parameters)
     // result reports as actualIterations, count from zero like a request's do, not from where the
     // previous fill left off.
     mContext.generationRound = 0;
+    // Bound on every fill, not only on a change: the LoRA manager is shared runtime state, and graph
+    // capture walks every adapter and leaves the last one bound. The content identity keys the fill's
+    // context-cache pages as the blocking path keys them.
+    {
+        std::string identity = mRuntime.resolveLoraCacheIdentity(parameters.loraWeightsName);
+        if (!mRuntime.selectLoraWeights(parameters.loraWeightsName))
+        {
+            throw std::invalid_argument("LoRA adapter '" + parameters.loraWeightsName + "' could not be bound.");
+        }
+        mContext.loraWeightsName = parameters.loraWeightsName;
+        mContext.loraCacheIdentity = std::move(identity);
+    }
     mContext.enableThinking = parameters.enableThinking;
     mContext.proposalSampling = parameters.proposalSampling;
     mBatchWide = parameters;
@@ -331,7 +343,8 @@ void RankRuntimeSession::checkBatchWide(BatchWideParameters const& parameters) c
 bool RankRuntimeSession::sameBatchWide(BatchWideParameters const& parameters) const noexcept
 {
     return parameters.enableThinking == mBatchWide.enableThinking
-        && parameters.proposalSampling == mBatchWide.proposalSampling && parameters.strategy == mBatchWide.strategy;
+        && parameters.proposalSampling == mBatchWide.proposalSampling && parameters.strategy == mBatchWide.strategy
+        && parameters.loraWeightsName == mBatchWide.loraWeightsName;
 }
 
 AdmissionResult RankRuntimeSession::admit(
@@ -410,10 +423,8 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     {
         throw std::invalid_argument("A runtime session admits exactly one sequence per request.");
     }
-    if (!request.loraWeightsName.empty())
-    {
-        throw std::invalid_argument("A runtime session does not serve per-request LoRA.");
-    }
+    // An unknown adapter is refused here, before the batch-wide latch modifies the session.
+    static_cast<void>(mRuntime.resolveLoraCacheIdentity(request.loraWeightsName));
     if (request.requests.front().pastTrajectory.has_value())
     {
         throw std::invalid_argument("A runtime session does not serve trajectory execution; use the blocking path.");
