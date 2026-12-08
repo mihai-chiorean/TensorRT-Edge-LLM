@@ -324,8 +324,8 @@ public:
     //! @brief Any thread: hand a request to the actor. Does not wait for it to start.
     //! @throws SubmitError if the engine is shutting down or the command queue is full
     //! @throws std::invalid_argument for a request the engine never serves (see the IFB support
-    //!         matrix): per-request LoRA, speech output, the legacy system-prompt capture,
-    //!         trajectory execution, more than one sequence per request.
+    //!         matrix): speech output, the legacy system-prompt capture, trajectory execution,
+    //!         more than one sequence per request.
     RequestHandle submit(LLMGenerationRequest request);
 
     //! @brief Any thread: cancel a request by id. Same effect and same guarantees as

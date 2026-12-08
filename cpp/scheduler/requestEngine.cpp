@@ -296,16 +296,6 @@ RequestEngine::~RequestEngine()
 
 RequestHandle RequestEngine::submit(LLMGenerationRequest request)
 {
-    // Rejected at submit: this version of in-flight batching does not support per-request
-    // LoRA. This is deliberately not a SubmitError -- that type means transient
-    // backpressure and callers may retry, while this request would be refused forever. The
-    // loraWeightsName compatibility field stays in BatchCompatibility's compared list so the
-    // invariant is already wired should per-request LoRA be supported later.
-    if (!request.loraWeightsName.empty())
-    {
-        throw std::invalid_argument(
-            "In-flight batching does not support per-request LoRA; submit rejects it outright.");
-    }
     if (request.requests.size() != 1)
     {
         throw std::invalid_argument("RequestEngine::submit() takes exactly one sequence per request.");

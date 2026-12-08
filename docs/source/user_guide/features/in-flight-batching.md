@@ -297,8 +297,9 @@ error message; they are never silently served one at a time.
 | Tensor parallelism | Not available; the server and Python API run on a single device in this release |
 | Hybrid Mamba models (Nemotron-H) | Starts and batches |
 
-Requests that carry per-request LoRA or a trajectory are rejected with HTTP 400
-under in-flight batching. Speech output is available on the default path only.
+Requests that carry a trajectory are rejected with HTTP 400 under in-flight
+batching. A LoRA adapter is batch-wide: requests naming different adapters (or an
+adapter and none) do not share a step, so the later one waits for the batch to empty. Speech output is available on the default path only.
 
 ## Speculative Decoding
 
