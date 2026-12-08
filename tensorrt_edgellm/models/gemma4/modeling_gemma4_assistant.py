@@ -313,7 +313,14 @@ class Gemma4AssistantDecoderLayer(nn.Module):
 
 
 class Gemma4AssistantMaskedEmbedder(nn.Module):
-    """HF-compatible ordered embedding logits for Gemma4 assistant."""
+    """HF-compatible ordered embedding logits for Gemma4 assistant.
+
+    Only tokens of the ``centroid_intermediate_top_k`` best clusters can win,
+    so the head is evaluated on those clusters' rows alone and scattered into
+    a vocabulary-wide row filled with the mask value.
+    """
+
+    _MASK_VALUE = -65504.0
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -340,35 +347,54 @@ class Gemma4AssistantMaskedEmbedder(nn.Module):
                                      module_name="masked_embedding.centroids")
         self.register_buffer("token_ordering",
                              torch.empty(self.vocab_size, dtype=torch.long))
-        self.register_buffer("token_to_centroid",
-                             torch.empty(self.vocab_size, dtype=torch.long))
+        # Cluster c owns tokens token_ordering[c * per : (c + 1) * per]; both
+        # tables are derived from the checkpoint in prepare_for_export().
+        self.register_buffer("cluster_token_ids",
+                             torch.empty(0, dtype=torch.long),
+                             persistent=False)
+        self.register_buffer("cluster_head_weight",
+                             torch.empty(0),
+                             persistent=False)
 
-    def prepare_for_export(self) -> None:
-        token_ordering = self.token_ordering.detach().to(torch.long).cpu()
-        cluster_ids = torch.arange(self.num_centroids,
-                                   dtype=torch.long).repeat_interleave(
-                                       self.vocab_size_per_centroid)
-        token_to_centroid = torch.empty(self.vocab_size, dtype=torch.long)
-        token_to_centroid[token_ordering] = cluster_ids
-        self.token_to_centroid.copy_(
-            token_to_centroid.to(self.token_to_centroid.device))
+    def prepare_for_export(self, lm_head_weight: torch.Tensor) -> None:
+        token_ordering = self.token_ordering.detach().to(torch.long)
+        self.cluster_token_ids = token_ordering.reshape(
+            self.num_centroids, self.vocab_size_per_centroid).clone()
+        self.cluster_head_weight = lm_head_weight.detach()[token_ordering].to(
+            torch.float16).reshape(self.num_centroids,
+                                   self.vocab_size_per_centroid,
+                                   self.hidden_size)
 
-    def forward(self, hidden_states: torch.Tensor,
-                lm_head_weight: torch.Tensor) -> torch.Tensor:
-        full_logits = F.linear(hidden_states,
-                               lm_head_weight.to(hidden_states.dtype))
+    def candidates(
+            self,
+            hidden_states: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(token_ids, logits)`` of the selected clusters' tokens."""
         centroid_logits = self.centroids(hidden_states)
         _, top_k_indices = torch.topk(centroid_logits,
                                       k=self.centroid_intermediate_top_k,
                                       dim=-1)
+        num_candidates = (self.centroid_intermediate_top_k *
+                          self.vocab_size_per_centroid)
+        lead_shape = hidden_states.shape[:-1]
+        clusters = top_k_indices.reshape(-1)
+        weight = torch.index_select(self.cluster_head_weight, 0,
+                                    clusters).reshape(*lead_shape,
+                                                      num_candidates,
+                                                      self.hidden_size)
+        logits = torch.matmul(weight.to(hidden_states.dtype),
+                              hidden_states.unsqueeze(-1)).squeeze(-1)
+        token_ids = torch.index_select(self.cluster_token_ids, 0,
+                                       clusters).reshape(
+                                           *lead_shape, num_candidates)
+        return token_ids, logits
 
-        token_to_centroid = self.token_to_centroid.view(
-            *([1] * (full_logits.ndim - 1)), self.vocab_size, 1)
-        selected_centroids = top_k_indices.unsqueeze(-2)
-        selected_mask = (token_to_centroid == selected_centroids).any(dim=-1)
-
-        mask_value = torch.full_like(full_logits, -65504.0)
-        return torch.where(selected_mask, full_logits, mask_value)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        token_ids, logits = self.candidates(hidden_states)
+        masked = torch.full((*hidden_states.shape[:-1], self.vocab_size),
+                            self._MASK_VALUE,
+                            dtype=logits.dtype,
+                            device=logits.device)
+        return masked.scatter(-1, token_ids, logits)
 
 
 class Gemma4AssistantForCausalLM(nn.Module):
@@ -424,8 +450,7 @@ class Gemma4AssistantForCausalLM(nn.Module):
                                   rope_rotary_cos_sin)
         hidden_states = self.model.norm(hidden_states).to(torch.float16)
         if self.masked_embedding is not None:
-            logits = self.masked_embedding(hidden_states,
-                                           self.model.embed_tokens.weight)
+            logits = self.masked_embedding(hidden_states)
         else:
             logits = F.linear(
                 hidden_states,
@@ -449,8 +474,7 @@ class Gemma4AssistantForCausalLM(nn.Module):
                                                  rope, **metadata)
         hidden_states = self.model.norm(hidden_states)
         if self.masked_embedding is not None:
-            logits = self.masked_embedding(hidden_states,
-                                           self.model.embed_tokens.weight)
+            logits = self.masked_embedding(hidden_states)
         else:
             logits = F.linear(
                 hidden_states,
@@ -478,7 +502,8 @@ class Gemma4AssistantForCausalLM(nn.Module):
         use_swa_kv_cache = any(layer.self_attn.use_swa_pool
                                for layer in self.model.layers)
         if self.masked_embedding is not None:
-            self.masked_embedding.prepare_for_export()
+            self.masked_embedding.prepare_for_export(
+                self.model.embed_tokens.weight)
         device = next(itertools.chain(self.parameters(),
                                       self.buffers())).device
         dtype16 = torch.float16
