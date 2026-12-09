@@ -51,7 +51,11 @@ Each compiled variant exports one C function with the signature:
   resets each lock to 0, so the buffer is reusable across launches with no
   per-call memset.
 - `group_size` — runtime `Int32` quantization group size; the shipped artifact
-  accepts multiples of 64 that divide `K`.
+  accepts multiples of 64 that divide `K`. The wrapper turns it into a
+  multiplier on the host and the kernel finds the scale row of a K tile with a
+  multiply and a shift (`int4_scale_row.py`), so the main loop has no integer
+  division. This holds for `K < 65536`. The `_g32` set indexes its rows with
+  trace-time constants and does not read the argument.
 - `swizzle` — runtime `Int32` grouped-M rasterization width (`1` = none).
 
 ## Baked configuration space (32 GEMM variants)
@@ -65,7 +69,7 @@ selects per shape:
 | CTA tile `(M,N,K)` | `16x128x64`, `32x128x64`, `64x128x64`, `128x128x64` | yes |
 | `num_stages` | `2`, `3`, `4` | yes |
 | `split_k` | selected values from `1`, `2`, `4` (in-kernel reduction for `>1`) | yes |
-| `group_size` | multiples of `64` that divide `K`; `32` | runtime arg for multiples of 64; `32` is a separate module set (`_g32` suffix) with the size baked |
+| `group_size` | multiples of `64` that divide `K`; `32` | runtime arg for multiples of 64; `32` is a separate module set (`_g32` suffix) |
 | `swizzle` | grouped-M width | **no — runtime arg** |
 | `num_k_tiles` | `ceil(K/64)` | **no — dynamic in K** |
 
@@ -76,10 +80,8 @@ the form `int4_fp16_gemm_<tile>_s<stages>_sk<splitk>` serve group sizes 64 and
 128 (one scale row per K-tile), and `..._g32` serves group 32 (two rows per
 K-tile), 32 GEMM functions in total. Both sets share the fragment weight layout.
 The plugin selects the set by its `group_size` attribute; the tactic table is
-shared. The `_g32` set bakes its group size: the scale row index divides by the
-trace-time constant, and the `group_size` argument, kept so both sets share one
-call signature, is not read. A `_g32` wrapper generated without that argument is
-also accepted by the plugin and the C++ tests.
+shared. A `_g32` wrapper generated without the `group_size` argument is also
+accepted by the plugin and the C++ tests.
 
 ### Important: split-K correctness contract
 
