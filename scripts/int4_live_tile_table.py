@@ -21,6 +21,22 @@ Input is the stdout of one or more runs of the kernel bench
 device. Output is `int4LiveTileTableSm<NN>.inc`: for every measured
 (N, K, group size) the fastest GEMM variant per row-count range.
 
+Usage, on the device and with the kernel archive the table is for (GPU otherwise
+idle, nothing compiling; at least two runs):
+
+    for run in 1 2; do
+      EDGELLM_INT4_CROSSOVER_BENCH=1 EDGELLM_INT4_BENCH_MODEL=e4b \
+      EDGELLM_INT4_BENCH_GROUP=32 EDGELLM_INT4_BENCH_MAX_M=8192 \
+      ./build/bin/unitTests/unitTestCuteDslKernels \
+        --gtest_filter='Int4Fp16GemmGemvCrossoverBench.*' > run$run.csv
+    done
+    python3 scripts/int4_live_tile_table.py run1.csv run2.csv --sm 87 \
+      --note "<device, date, kernel archive>" \
+      --out cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm87.inc
+
+The timings belong to the generated kernel objects, so a table is valid for one
+kernel archive; name it in `--note` and regenerate when the archive changes.
+
 Each measured M closes a range: the variant chosen at M serves the row counts
 above the previous measured M up to M, and the last one serves every larger M.
 A variant keeps the next range when it is within `--tolerance` of that range's
