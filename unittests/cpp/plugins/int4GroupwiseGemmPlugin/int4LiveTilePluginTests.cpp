@@ -25,6 +25,7 @@
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
 
 #include "kernels/weightsTransform/int4/groupwiseGemm/v2/int4CuteDslRepack.h"
+#include "platformCompat.h"
 #include "plugins/int4GroupwiseGemmPluginV2/int4LiveTilePolicy.h"
 #include "testPluginLoader.h"
 
@@ -118,11 +119,11 @@ public:
     ScopedEnv(char const* name, char const* value)
         : mName(name)
     {
-        setenv(name, value, 1);
+        test::setEnv(name, value);
     }
     ~ScopedEnv()
     {
-        unsetenv(mName);
+        test::unsetEnv(mName);
     }
 
 private:
@@ -307,10 +308,13 @@ TEST(Int4LiveTilePluginTest, EnqueueMatchesFp32ReferenceAcrossRowRanges)
         DeviceBuffer<__half> dA(hA.size()), dScales(hScales.size()), dC(static_cast<size_t>(maxM) * n);
         DeviceBuffer<uint8_t> dPacked(hPacked.size());
         DeviceBuffer<int8_t> dFragments(static_cast<size_t>(fragmentRows) * 512);
-        ASSERT_EQ(cudaMemcpy(dA.ptr, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(dScales.ptr, hScales.data(), hScales.size() * sizeof(__half), cudaMemcpyHostToDevice),
+        ASSERT_EQ(cudaMemcpyAsync(dA.ptr, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
             cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(dPacked.ptr, hPacked.data(), hPacked.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpyAsync(
+                      dScales.ptr, hScales.data(), hScales.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
+            cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpyAsync(dPacked.ptr, hPacked.data(), hPacked.size(), cudaMemcpyHostToDevice, stream), cudaSuccess);
         ASSERT_EQ(kernel::launchModelOptInt4CuteDslRepack(dPacked.ptr, dFragments.ptr, n, k, stream), cudaSuccess);
         ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 
