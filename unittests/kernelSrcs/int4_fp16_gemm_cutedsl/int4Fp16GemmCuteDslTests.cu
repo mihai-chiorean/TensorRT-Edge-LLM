@@ -40,7 +40,10 @@ static inline cudaError_t cudaLibraryUnload(cudaLibrary_t lib)
 #endif // TRT_EDGELLM_CUDA_LIBRARY_T_COMPAT
 
 #include "cutedsl_all.h"
+#include "plugins/int4GroupwiseGemmPluginV2/int4LiveTilePolicy.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -48,6 +51,7 @@ static inline cudaError_t cudaLibraryUnload(cudaLibrary_t lib)
 #include <gtest/gtest.h>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -384,6 +388,36 @@ std::vector<Int4GemmTestConfig> buildConfigs()
         v.push_back(Int4GemmTestConfig{64, 128, 256, 16, 128, 64, 4, 2, g, 1});  // small low-M split-K shape
     }
     v.push_back(Int4GemmTestConfig{200, 160, 256, 16, 128, 64, 4, 1, 64, 1}); // G64 plus M/N residues
+
+    // Every (variant, K, group size) the SM87 live-tile table routes, at both ends
+    // of its row range. N is cut to two tiles and M is capped: the reference is
+    // computed on the host.
+    constexpr int32_t kLiveTileN = 256, kLiveTileMaxM = 256;
+    trt_edgellm::plugins::Int4LiveTileTable const table = trt_edgellm::plugins::int4LiveTileTable(87);
+    std::set<std::array<int32_t, 6>> seen;
+    int32_t previousMaxM = 0;
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        auto const& row = table.rows[i];
+        bool const firstOfShape = i == 0 || row.n != table.rows[i - 1].n || row.k != table.rows[i - 1].k
+            || row.groupSize != table.rows[i - 1].groupSize;
+        int32_t const lowM = firstOfShape ? 1 : previousMaxM + 1;
+        previousMaxM = row.maxM;
+        if (row.groupSize == 32 && !kHasGroup32)
+        {
+            continue;
+        }
+        for (int32_t const m : {lowM, row.maxM})
+        {
+            if (m > kLiveTileMaxM
+                || !seen.insert({m, row.k, row.groupSize, row.tile.bM, row.tile.stages, row.tile.splitK}).second)
+            {
+                continue;
+            }
+            v.push_back(Int4GemmTestConfig{m, std::min(row.n, kLiveTileN), row.k, row.tile.bM, 128, 64, row.tile.stages,
+                row.tile.splitK, row.groupSize, 1});
+        }
+    }
     return v;
 }
 

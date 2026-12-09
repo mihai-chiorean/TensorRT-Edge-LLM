@@ -153,6 +153,19 @@ CuteDslInt4Variant const& cuteDslInt4VariantAt(int32_t index)
     return kVariants[index];
 }
 
+int32_t cuteDslInt4FindVariant(int32_t bM, int32_t stages, int32_t splitK)
+{
+    for (int32_t i = 0; i < cuteDslInt4NumVariants(); ++i)
+    {
+        CuteDslInt4Variant const& v = kVariants[i];
+        if (v.bM == bM && v.stages == stages && v.splitK == splitK)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
 bool cuteDslInt4VariantValid(CuteDslInt4Variant const& v, int32_t N, int32_t K)
 {
     if (N <= 0 || K <= 0 || K % 64 != 0)

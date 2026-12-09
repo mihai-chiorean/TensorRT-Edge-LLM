@@ -1,0 +1,378 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Int4GroupwiseGemmPluginV2 with the live-tile tactic, at the plugin boundary:
+ * which tactics a build is offered, that engines built with a timed tactic keep
+ * loading, and that enqueue matches an FP32 host reference at the row counts
+ * where the live-tile table of the test device changes variant.
+ */
+
+#ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+
+#include "kernels/weightsTransform/int4/groupwiseGemm/v2/int4CuteDslRepack.h"
+#include "plugins/int4GroupwiseGemmPluginV2/int4LiveTilePolicy.h"
+#include "testPluginLoader.h"
+
+#include <NvInfer.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <set>
+#include <tuple>
+#include <vector>
+
+namespace trt_edgellm::plugins
+{
+namespace
+{
+using namespace nvinfer1;
+
+constexpr char const* kName{"Int4GroupwiseGemmPluginV2"};
+constexpr char const* kLiveTileEnv{"EDGELLM_INT4_LIVE_TILE"};
+constexpr int32_t kNumVariants{16};
+// Largest M the enqueue test runs; bounds the activation and output buffers.
+constexpr int32_t kMaxTestM{512};
+constexpr int32_t kReferenceColumns{24};
+
+#ifdef CUTE_DSL_INT4_FP16_GEMM_G32_ENABLED
+constexpr bool kHasGroup32{true};
+#else
+constexpr bool kHasGroup32{false};
+#endif
+
+int32_t divUp(int32_t a, int32_t b)
+{
+    return (a + b - 1) / b;
+}
+
+int32_t deviceSmVersion()
+{
+    int32_t major{}, minor{};
+    EXPECT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
+    EXPECT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
+    return major * 10 + minor;
+}
+
+std::unique_ptr<IPluginV3> createPlugin(int32_t n, int32_t k, int32_t groupSize, int64_t maxLockWorkspaceBytes = 0)
+{
+    auto* creator = static_cast<IPluginCreatorV3One*>(getPluginRegistry()->getCreator(kName, "1", ""));
+    if (creator == nullptr)
+    {
+        return nullptr;
+    }
+    std::array<PluginField, 4> const fields{PluginField("gemm_n", &n, PluginFieldType::kINT32, 1),
+        PluginField("gemm_k", &k, PluginFieldType::kINT32, 1),
+        PluginField("group_size", &groupSize, PluginFieldType::kINT32, 1),
+        PluginField("max_lock_workspace_bytes", &maxLockWorkspaceBytes, PluginFieldType::kINT64, 1)};
+    PluginFieldCollection const fc{static_cast<int32_t>(fields.size()), fields.data()};
+    return std::unique_ptr<IPluginV3>(creator->createPlugin("live_tile_test", &fc, TensorRTPhase::kRUNTIME));
+}
+
+std::vector<int32_t> offeredTactics(IPluginV3& plugin)
+{
+    auto* build = static_cast<IPluginV3OneBuild*>(plugin.getCapabilityInterface(PluginCapabilityType::kBUILD));
+    std::vector<int32_t> tactics(static_cast<size_t>(build->getNbTactics()));
+    EXPECT_EQ(build->getValidTactics(tactics.data(), static_cast<int32_t>(tactics.size())), 0);
+    return tactics;
+}
+
+// First table shape of this device that the loaded artifact can run.
+Int4LiveTileRow const* firstUsableRow(Int4LiveTileTable table)
+{
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        if (table.rows[i].groupSize != 32 || kHasGroup32)
+        {
+            return &table.rows[i];
+        }
+    }
+    return nullptr;
+}
+
+class ScopedEnv
+{
+public:
+    ScopedEnv(char const* name, char const* value)
+        : mName(name)
+    {
+        setenv(name, value, 1);
+    }
+    ~ScopedEnv()
+    {
+        unsetenv(mName);
+    }
+
+private:
+    char const* mName;
+};
+
+TEST(Int4LiveTilePluginTest, MeasuredShapeOffersOnlyTheLiveTileTactic)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(deviceSmVersion()));
+    if (row == nullptr)
+    {
+        GTEST_SKIP() << "No live-tile table for this device";
+    }
+    auto plugin = createPlugin(row->n, row->k, row->groupSize);
+    ASSERT_NE(plugin, nullptr);
+    EXPECT_EQ(offeredTactics(*plugin), std::vector<int32_t>{kInt4LiveTileTactic});
+}
+
+TEST(Int4LiveTilePluginTest, SwitchOffOffersTheTimedVariants)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(deviceSmVersion()));
+    if (row == nullptr)
+    {
+        GTEST_SKIP() << "No live-tile table for this device";
+    }
+    ScopedEnv const off(kLiveTileEnv, "0");
+    auto plugin = createPlugin(row->n, row->k, row->groupSize);
+    ASSERT_NE(plugin, nullptr);
+    auto const tactics = offeredTactics(*plugin);
+    EXPECT_GT(tactics.size(), 1u);
+    for (int32_t const tactic : tactics)
+    {
+        EXPECT_GE(tactic, 1);
+        EXPECT_LE(tactic, kNumVariants);
+    }
+}
+
+TEST(Int4LiveTilePluginTest, UnmeasuredShapeOffersTheTimedVariants)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    constexpr int32_t kN{384}, kK{192};
+    ASSERT_EQ(int4LiveTileSelect(int4LiveTileTable(deviceSmVersion()), kN, kK, 128, 12), nullptr);
+    auto plugin = createPlugin(kN, kK, 128);
+    ASSERT_NE(plugin, nullptr);
+    auto const tactics = offeredTactics(*plugin);
+    EXPECT_GT(tactics.size(), 1u);
+    EXPECT_EQ(std::count(tactics.begin(), tactics.end(), kInt4LiveTileTactic), 0);
+}
+
+TEST(Int4LiveTilePluginTest, TimedAndLiveTileTacticsAreBothAccepted)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    auto plugin = createPlugin(10240, 2560, 128);
+    ASSERT_NE(plugin, nullptr);
+    auto* runtime = static_cast<IPluginV3OneRuntime*>(plugin->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+    EXPECT_EQ(runtime->setTactic(kInt4LiveTileTactic), 0);
+    for (int32_t tactic = 0; tactic <= kNumVariants; ++tactic)
+    {
+        EXPECT_EQ(runtime->setTactic(tactic), 0) << tactic;
+    }
+    EXPECT_EQ(runtime->setTactic(kNumVariants + 1), -1);
+    EXPECT_EQ(runtime->setTactic(kInt4LiveTileTactic - 1), -1);
+}
+
+inline int32_t signedNibble(std::vector<uint8_t> const& packed, int32_t n, int32_t k, int32_t kTotal)
+{
+    uint8_t const byte = packed[static_cast<size_t>(n / 2) * kTotal + k];
+    int32_t const nibble = (n % 2 == 0) ? (byte & 0xF) : ((byte >> 4) & 0xF);
+    return nibble >= 8 ? nibble - 16 : nibble;
+}
+
+template <typename T>
+struct DeviceBuffer
+{
+    T* ptr{nullptr};
+    explicit DeviceBuffer(size_t count)
+    {
+        EXPECT_EQ(cudaMalloc(&ptr, std::max<size_t>(count, 1) * sizeof(T)), cudaSuccess);
+    }
+    ~DeviceBuffer()
+    {
+        cudaFree(ptr);
+    }
+    DeviceBuffer(DeviceBuffer const&) = delete;
+    DeviceBuffer& operator=(DeviceBuffer const&) = delete;
+};
+
+PluginTensorDesc desc2d(int64_t rows, int64_t cols, DataType type)
+{
+    PluginTensorDesc d{};
+    d.dims.nbDims = 2;
+    d.dims.d[0] = rows;
+    d.dims.d[1] = cols;
+    d.type = type;
+    d.format = TensorFormat::kLINEAR;
+    return d;
+}
+
+// Both ends of every row range of the shape, up to kMaxTestM, plus the
+// verification row counts of one and two decode slots.
+std::vector<int32_t> rowCountsOf(Int4LiveTileTable table, int32_t n, int32_t k, int32_t groupSize)
+{
+    std::set<int32_t> counts{12, 24};
+    int32_t previousMaxM{0};
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        Int4LiveTileRow const& row = table.rows[i];
+        if (row.n != n || row.k != k || row.groupSize != groupSize)
+        {
+            continue;
+        }
+        counts.insert(previousMaxM + 1);
+        if (row.maxM != kInt4LiveTileOpenEnded)
+        {
+            counts.insert(row.maxM);
+        }
+        previousMaxM = row.maxM;
+    }
+    std::vector<int32_t> result;
+    for (int32_t const m : counts)
+    {
+        if (m <= kMaxTestM)
+        {
+            result.push_back(m);
+        }
+    }
+    return result;
+}
+
+// Runs every measured shape of the device through enqueue with the live-tile
+// tactic. The reference is computed on evenly spaced output columns, which keeps
+// the 262144-wide LM head affordable on the host.
+TEST(Int4LiveTilePluginTest, EnqueueMatchesFp32ReferenceAcrossRowRanges)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    Int4LiveTileTable const table = int4LiveTileTable(deviceSmVersion());
+    if (firstUsableRow(table) == nullptr)
+    {
+        GTEST_SKIP() << "No live-tile table for this device";
+    }
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    std::set<std::tuple<int32_t, int32_t, int32_t>> shapes;
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        if (table.rows[i].groupSize != 32 || kHasGroup32)
+        {
+            shapes.insert({table.rows[i].n, table.rows[i].k, table.rows[i].groupSize});
+        }
+    }
+    for (auto const& [n, k, groupSize] : shapes)
+    {
+        SCOPED_TRACE(testing::Message() << "N=" << n << " K=" << k << " group=" << groupSize);
+        std::vector<int32_t> const rowCounts = rowCountsOf(table, n, k, groupSize);
+        int32_t const maxM = rowCounts.back();
+        int32_t const scaleRows = k / groupSize;
+
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> activationDist(-1.f, 1.f);
+        std::uniform_real_distribution<float> scaleDist(0.01f, 0.2f);
+        std::vector<__half> hA(static_cast<size_t>(maxM) * k);
+        std::vector<uint8_t> hPacked(static_cast<size_t>(n / 2) * k);
+        std::vector<__half> hScales(static_cast<size_t>(scaleRows) * n);
+        for (auto& v : hA)
+        {
+            v = __float2half(activationDist(rng));
+        }
+        for (size_t i = 0; i < hPacked.size(); i += sizeof(uint32_t))
+        {
+            uint32_t const word = rng();
+            std::memcpy(&hPacked[i], &word, std::min(sizeof(word), hPacked.size() - i));
+        }
+        for (auto& v : hScales)
+        {
+            v = __float2half(scaleDist(rng));
+        }
+
+        int32_t const fragmentRows = kernel::int4CuteDslFragmentRows(n, k);
+        DeviceBuffer<__half> dA(hA.size()), dScales(hScales.size()), dC(static_cast<size_t>(maxM) * n);
+        DeviceBuffer<uint8_t> dPacked(hPacked.size());
+        DeviceBuffer<int8_t> dFragments(static_cast<size_t>(fragmentRows) * 512);
+        ASSERT_EQ(cudaMemcpy(dA.ptr, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(dScales.ptr, hScales.data(), hScales.size() * sizeof(__half), cudaMemcpyHostToDevice),
+            cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(dPacked.ptr, hPacked.data(), hPacked.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(kernel::launchModelOptInt4CuteDslRepack(dPacked.ptr, dFragments.ptr, n, k, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+        int64_t const lockBytes = static_cast<int64_t>(divUp(maxM, 16)) * divUp(n, 128) * sizeof(int32_t);
+        auto plugin = createPlugin(n, k, groupSize, lockBytes);
+        ASSERT_NE(plugin, nullptr);
+        auto* runtime
+            = static_cast<IPluginV3OneRuntime*>(plugin->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+        ASSERT_EQ(runtime->setTactic(kInt4LiveTileTactic), 0);
+        std::unique_ptr<IPluginV3> attached(runtime->attachToContext(nullptr));
+        ASSERT_NE(attached, nullptr);
+        auto* rt = static_cast<IPluginV3OneRuntime*>(attached->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+
+        std::vector<int32_t> columns;
+        for (int32_t c = 0; c < kReferenceColumns; ++c)
+        {
+            columns.push_back(static_cast<int32_t>(static_cast<int64_t>(c) * (n - 1) / (kReferenceColumns - 1)));
+        }
+        std::vector<float> weightColumn(static_cast<size_t>(k));
+        for (int32_t const m : rowCounts)
+        {
+            std::array<PluginTensorDesc, 3> const in{desc2d(m, k, DataType::kHALF),
+                desc2d(fragmentRows, 512, DataType::kINT8), desc2d(scaleRows, n, DataType::kHALF)};
+            PluginTensorDesc const out = desc2d(m, n, DataType::kHALF);
+            std::array<void const*, 3> const inputs{dA.ptr, dFragments.ptr, dScales.ptr};
+            std::array<void*, 1> const outputs{dC.ptr};
+            ASSERT_EQ(cudaMemsetAsync(dC.ptr, 0, static_cast<size_t>(m) * n * sizeof(__half), stream), cudaSuccess);
+            ASSERT_EQ(rt->onShapeChange(in.data(), 3, &out, 1), 0) << "M=" << m;
+            ASSERT_EQ(rt->enqueue(in.data(), &out, inputs.data(), outputs.data(), nullptr, stream), 0) << "M=" << m;
+            ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            std::vector<__half> hC(static_cast<size_t>(m) * n);
+            ASSERT_EQ(cudaMemcpy(hC.data(), dC.ptr, hC.size() * sizeof(__half), cudaMemcpyDeviceToHost), cudaSuccess);
+
+            float maxDiff{0.f}, refMax{0.f};
+            for (int32_t const column : columns)
+            {
+                for (int32_t kk = 0; kk < k; ++kk)
+                {
+                    weightColumn[kk] = static_cast<float>(signedNibble(hPacked, column, kk, k))
+                        * __half2float(hScales[static_cast<size_t>(kk / groupSize) * n + column]);
+                }
+                for (int32_t row = 0; row < m; ++row)
+                {
+                    float reference{0.f};
+                    __half const* const a = hA.data() + static_cast<size_t>(row) * k;
+                    for (int32_t kk = 0; kk < k; ++kk)
+                    {
+                        reference += __half2float(a[kk]) * weightColumn[kk];
+                    }
+                    float const got = __half2float(hC[static_cast<size_t>(row) * n + column]);
+                    ASSERT_TRUE(std::isfinite(got)) << "M=" << m << " row=" << row << " column=" << column;
+                    maxDiff = std::max(maxDiff, std::abs(got - reference));
+                    refMax = std::max(refMax, std::abs(reference));
+                }
+            }
+            EXPECT_LT(maxDiff / (refMax + 1e-8f), 0.05f) << "M=" << m << " maxDiff=" << maxDiff << " refMax=" << refMax;
+        }
+    }
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+} // namespace
+} // namespace trt_edgellm::plugins
+
+#endif // CUTE_DSL_INT4_FP16_GEMM_ENABLED
