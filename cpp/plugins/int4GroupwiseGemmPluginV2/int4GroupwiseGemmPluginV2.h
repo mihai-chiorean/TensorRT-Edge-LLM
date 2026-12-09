@@ -177,11 +177,14 @@ public:
     //! @param pluginNamespace Namespace string
     void setPluginNamespace(char const* pluginNamespace) noexcept;
 
-    //! @brief Number of custom tactics (valid cuteDSL variants for this N/K).
+    //! @brief Number of custom tactics: one (kInt4LiveTileTactic) for a shape the
+    //! live-tile table covers on this device, else the valid cuteDSL variants for this N/K.
     int32_t getNbTactics() noexcept override;
-    //! @brief Fill the valid custom tactic ids (positive; = variant index + 1).
+    //! @brief Fill the custom tactic ids: kInt4LiveTileTactic, or the variant ids
+    //! (positive; = variant index + 1).
     int32_t getValidTactics(int32_t* tactics, int32_t nbTactics) noexcept override;
-    //! @brief Select a tactic (>0 = cuteDSL variant id; 0 = default variant).
+    //! @brief Select a tactic (kInt4LiveTileTactic = variant by live row count;
+    //! other >0 = cuteDSL variant id; 0 = default variant).
     int32_t setTactic(int32_t tactic) noexcept override;
     //! @brief Opt into TRT's build timing cache so identical-shape int4 layers are
     //! autotuned once.
@@ -195,8 +198,23 @@ private:
     int32_t mGemmK{};
     int32_t mGroupSize{};
 
-    //! Selected tactic: >0 = cuteDSL variant id (table index + 1); 0 = default.
+    //! Selected tactic: kInt4LiveTileTactic = variant by live row count; other
+    //! >0 = cuteDSL variant id (table index + 1); 0 = default.
     int32_t mTactic{0};
+
+    //! The live-tile table rows of this layer's shape on this device, resolved to
+    //! compiled variant indices (ascending maxM). Empty when the table has no row
+    //! for the shape or names a variant the artifact cannot run for it.
+    struct LiveTile
+    {
+        int32_t maxM;
+        int32_t variantIndex;
+    };
+    std::vector<LiveTile> mLiveTiles;
+
+    void resolveLiveTiles() noexcept;
+    //! Variant index for a launch of m rows, or -1 when the tactic is invalid.
+    int32_t selectVariant(int32_t m) const noexcept;
 
     //! Profile opt token count (M = batch*seq), captured in configurePlugin. Used
     //! only to prune the autotune tactic list by CTA-tile (see getValidTactics).
