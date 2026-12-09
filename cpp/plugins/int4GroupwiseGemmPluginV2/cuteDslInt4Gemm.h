@@ -59,6 +59,10 @@ int32_t cuteDslInt4FindVariant(int32_t bM, int32_t stages, int32_t splitK);
 //! splitK divides ceil(K/bK). (bN is always 128; N residue is predicated.)
 bool cuteDslInt4VariantValid(CuteDslInt4Variant const& v, int32_t N, int32_t K);
 
+//! The kernels that take the group size at run time find the scale row of a K tile with a multiply-shift
+//! that is exact below this K (kernelSrcs/int4_fp16_gemm_cutedsl/int4_scale_row.py).
+constexpr int32_t kCuteDslInt4RuntimeGroupMaxK = 1 << 16;
+
 //! True if the artifact carries variants that serve this quantization group size:
 //! any multiple of 64, and 32 when the artifact has the `_g32` variants (the scale
 //! rows staged per K-tile are compile-time in the CuTe DSL kernels).

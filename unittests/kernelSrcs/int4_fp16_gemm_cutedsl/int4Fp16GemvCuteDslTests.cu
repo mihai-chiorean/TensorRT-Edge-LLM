@@ -341,6 +341,8 @@ std::vector<Int4GemvTestConfig> buildConfigs()
                 v.push_back(Int4GemvTestConfig{M, s[0], s[1], 32});
             }
         }
+        // A group size that is not a power of two: three K tiles per scale row.
+        v.push_back(Int4GemvTestConfig{M, 160, 768, 192});
     }
     return v;
 }

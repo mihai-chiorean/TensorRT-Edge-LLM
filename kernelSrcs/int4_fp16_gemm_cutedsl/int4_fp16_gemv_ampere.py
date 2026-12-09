@@ -77,6 +77,7 @@ from common import (
 # consume the identical offline fragment weight buffer, so one dequant serves
 # both and keeps them bit-identical).
 from int4_dequant import _dequant_int4_word
+from int4_scale_row import scale_row_multiplier, scale_row_of_tile
 
 
 # fp16x2 fma / horizontal-sum device helpers for the CUDA-core accumulation.
@@ -107,9 +108,22 @@ def _hsum2(acc, *, loc=None, ip=None):
 # One-tile building blocks for the UNROLL2 mainloop.  Module-level on purpose:
 # the DSL forbids closures that capture dynamic values (or ``self``) inside a
 # dynamic loop, so every operand is passed explicitly.  BK=64 is baked in.
-def _u2_dequant_tile(kt, wr, G, r, s_lo, s_hi, mScales):
+def _scale_row(kt, r, scale_row_mul, fine_shift):
+    """Scale row of 16-wide k-block ``r`` of K tile ``kt``.
+
+    ``fine_shift`` is a trace-time int: log2 of a group size below the K tile,
+    or 0 when the group size is a run-time multiple of the K tile.
+    """
+    if cutlass.const_expr(fine_shift > 0):
+        g = (kt * Int32(64) + Int32(16) * r) >> Int32(fine_shift)
+    else:
+        g = scale_row_of_tile(kt, scale_row_mul)
+    return g
+
+
+def _u2_dequant_tile(kt, wr, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales):
     """Load this tile's two scales and dequant its 4 c-words -> 4x(4 half2)."""
-    g = (kt * Int32(64) + Int32(16) * r) // G
+    g = _scale_row(kt, r, scale_row_mul, fine_shift)
     slo = mScales[g, s_lo]
     shi = mScales[g, s_hi]
     dqc = []
@@ -154,6 +168,10 @@ class Int4Fp16GemvAmpere:
             raise ValueError("m must be positive")
         if group_size % 16 != 0:
             raise ValueError("group_size must be a multiple of 16")
+        if group_size < 64 and group_size & (group_size - 1) != 0:
+            raise ValueError("group_size below the K tile must be a power of two")
+        if group_size >= 64 and group_size % 64 != 0:
+            raise ValueError("group_size must be a multiple of the K tile (64)")
         if not 1 <= warp_groups <= 32:
             raise ValueError("warp_groups must be in [1, 32]")
         self.M = int(m)
@@ -192,6 +210,10 @@ class Int4Fp16GemvAmpere:
         group_size: Int32,
         stream: cuda.CUstream,
     ) -> None:
+        if cutlass.const_expr(self.group_size < self.BK):
+            scale_row_mul = Int32(0)
+        else:
+            scale_row_mul = scale_row_multiplier(group_size // Int32(self.BK))
         num_n_blocks = cute.ceil_div(mOut.shape[1], self.BN)
         # grid.x packs (N-block, column-group): bx = nb*4 + cg; grid.y = N-pair.
         if cutlass.const_expr(self.MINB > 0):
@@ -199,7 +221,7 @@ class Int4Fp16GemvAmpere:
             # overrides the inferred size, so it must be the allocator's real
             # footprint (sRed [W, 8, M, 2] Float32).
             smem_bytes = self.W * 8 * self.M * 2 * 4
-            self.kernel(mA, mQW, mScales, mOut, group_size).launch(
+            self.kernel(mA, mQW, mScales, mOut, scale_row_mul).launch(
                 grid=(cute.size(num_n_blocks) * 4, 2, 1),
                 block=[self.num_threads, 1, 1],
                 stream=stream,
@@ -207,7 +229,7 @@ class Int4Fp16GemvAmpere:
                 smem=smem_bytes,
             )
         else:
-            self.kernel(mA, mQW, mScales, mOut, group_size).launch(
+            self.kernel(mA, mQW, mScales, mOut, scale_row_mul).launch(
                 grid=(cute.size(num_n_blocks) * 4, 2, 1),
                 block=[self.num_threads, 1, 1],
                 stream=stream,
@@ -220,7 +242,7 @@ class Int4Fp16GemvAmpere:
         mQW: cute.Tensor,
         mScales: cute.Tensor,
         mOut: cute.Tensor,
-        group_size: Int32,
+        scale_row_mul: Int32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bx, pblk, _ = cute.arch.block_idx()
@@ -228,7 +250,7 @@ class Int4Fp16GemvAmpere:
         cg = bx % Int32(4)
 
         M = self.M
-        G = group_size
+        fine_shift = self.group_size.bit_length() - 1 if self.group_size < self.BK else 0
         N = mOut.shape[1]
         K = mA.shape[1]
         num_k_tiles = K // Int32(self.BK)
@@ -277,14 +299,14 @@ class Int4Fp16GemvAmpere:
                 # live range).  Which wins is M-dependent; either way the two
                 # weight loads above stay hoisted, which is what buys the win.
                 if cutlass.const_expr(self.U2_EAGER):
-                    dqcA = _u2_dequant_tile(kt, wreg, G, r, s_lo, s_hi, mScales)
-                    dqcB = _u2_dequant_tile(kt + Int32(self.W), wregB, G, r, s_lo, s_hi, mScales)
+                    dqcA = _u2_dequant_tile(kt, wreg, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales)
+                    dqcB = _u2_dequant_tile(kt + Int32(self.W), wregB, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales)
                     _u2_fma_tile(kt, dqcA, r, mA128, psum, M)
                     _u2_fma_tile(kt + Int32(self.W), dqcB, r, mA128, psum, M)
                 else:
-                    dqcA = _u2_dequant_tile(kt, wreg, G, r, s_lo, s_hi, mScales)
+                    dqcA = _u2_dequant_tile(kt, wreg, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales)
                     _u2_fma_tile(kt, dqcA, r, mA128, psum, M)
-                    dqcB = _u2_dequant_tile(kt + Int32(self.W), wregB, G, r, s_lo, s_hi, mScales)
+                    dqcB = _u2_dequant_tile(kt + Int32(self.W), wregB, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales)
                     _u2_fma_tile(kt + Int32(self.W), dqcB, r, mA128, psum, M)
             if grp < num_k_tiles:
                 ntl = (num_k_tiles - grp + Int32(self.W) - 1) // Int32(self.W)
@@ -292,7 +314,7 @@ class Int4Fp16GemvAmpere:
                     kt_t = grp + (ntl - Int32(1)) * Int32(self.W)
                     row_t = (nb * num_k_tiles + kt_t) * Int32(self.KN) + Int32(2) * r + pblk
                     wreg128[0] = mQW128[row_t, n_base]
-                    dqc_t = _u2_dequant_tile(kt_t, wreg, G, r, s_lo, s_hi, mScales)
+                    dqc_t = _u2_dequant_tile(kt_t, wreg, scale_row_mul, fine_shift, r, s_lo, s_hi, mScales)
                     _u2_fma_tile(kt_t, dqc_t, r, mA128, psum, M)
         else:
             # Software-pipelined weight load: the dynamic tile loop otherwise
@@ -322,7 +344,7 @@ class Int4Fp16GemvAmpere:
                     row = (nb * num_k_tiles + kt) * Int32(self.KN) + Int32(2) * r + pblk
                     wreg128[0] = mQW128[row, n_base]
                     w = [Uint32(wreg[c]) for c in range(4)]
-                g = (kt * Int32(self.BK) + Int32(16) * r) // G
+                g = _scale_row(kt, r, scale_row_mul, fine_shift)
                 slo = mScales[g, s_lo]
                 shi = mScales[g, s_hi]
                 ac = kt * Int32(self.BK // 8) + Int32(2) * r   # Int128 act col base

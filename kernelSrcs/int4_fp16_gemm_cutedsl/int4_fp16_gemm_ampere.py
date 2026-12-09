@@ -86,6 +86,7 @@ from common import (
     parse_comma_separated_ints,
 )
 from int4_dequant import _dequant_int4_word
+from int4_scale_row import scale_row_multiplier, scale_row_of_tile
 
 
 class Int4Fp16GemmAmpere:
@@ -167,6 +168,10 @@ class Int4Fp16GemmAmpere:
         if self.bK % self.group_size != 0 and self.group_size % self.bK != 0:
             raise ValueError("group_size and bK must be compatible (one divides the other)")
         self.groups_per_tile = max(1, self.bK // self.group_size)
+        if self.bK & (self.bK - 1) != 0:
+            raise ValueError("bK must be a power of two")
+        if self.groups_per_tile > 1 and self.group_size & (self.group_size - 1) != 0:
+            raise ValueError("group_size below bK must be a power of two")
         # The number of K-tiles in the full problem is passed into the mainloop
         # dynamically as ``k_tile_count`` (derived at trace time from A's K
         # extent), so the compiled kernel is shape-agnostic in K.
@@ -270,6 +275,13 @@ class Int4Fp16GemmAmpere:
             permutation_mnk=permutation_mnk,
         )
 
+        # Groups finer than a K tile index their scale rows with trace-time
+        # constants; the run-time group size is read only by the coarse set.
+        if cutlass.const_expr(self.groups_per_tile > 1):
+            scale_row_mul = Int32(0)
+        else:
+            scale_row_mul = scale_row_multiplier(group_size // Int32(self.bK))
+
         grid_dim = cute.ceil_div(mC.shape, (self.bM, self.bN))
         self.kernel(
             mA,
@@ -286,7 +298,7 @@ class Int4Fp16GemmAmpere:
             tiled_copy_A,
             tiled_copy_C,
             tiled_mma,
-            group_size,
+            scale_row_mul,
             swizzle,
         ).launch(
             grid=(cute.size(grid_dim[0]), cute.size(grid_dim[1]), self.split_k),
@@ -312,7 +324,7 @@ class Int4Fp16GemmAmpere:
         tiled_copy_A: cute.TiledCopy,
         tiled_copy_C: cute.TiledCopy,
         tiled_mma: cute.TiledMma,
-        group_size: Int32,
+        scale_row_mul: Int32,
         swizzle: Int32,
     ) -> None:
         tidx, _, _ = cute.arch.thread_idx()
@@ -423,7 +435,7 @@ class Int4Fp16GemmAmpere:
         # Prologue: cp.async A, stage scales, and keep biased INT4 B packed in sB.
         self._load_scale_tile(
             mScales, sScale, tidx, block_n_idx, residual_k, k_tile_index, 0,
-            mA.shape[1], mC.shape[1], group_size
+            mA.shape[1], mC.shape[1], scale_row_mul
         )
         for k in range(tApA.shape[2]):
             if cute.elem_less(cutlass.Int32(-1), tAcA[0, 0, k, 0][1]):
@@ -452,7 +464,7 @@ class Int4Fp16GemmAmpere:
                 stage,
                 mA.shape[1],
                 mC.shape[1],
-                group_size,
+                scale_row_mul,
             )
             cute.copy(
                 tiled_copy_A,
@@ -555,7 +567,7 @@ class Int4Fp16GemmAmpere:
                             smem_pipe_write,
                             mA.shape[1],
                             mC.shape[1],
-                            group_size,
+                            scale_row_mul,
                         )
                         cute.copy(
                             tiled_copy_A,
@@ -839,7 +851,7 @@ class Int4Fp16GemmAmpere:
         stage: Int32,
         k_extent: Int32,
         n_extent: Int32,
-        group_size: Int32,
+        scale_row_mul: Int32,
     ) -> None:
         # Stage scales with cp.async, exactly like A and B, instead of a
         # synchronous global->register->shared round-trip.  Scales are fp16
@@ -873,9 +885,15 @@ class Int4Fp16GemmAmpere:
                     # >1 (e.g. group_size=32, bK=64) stages each group's row into
                     # sScale[stage, sub, :].
                     for sub in range(self.groups_per_tile):
-                        scale_row = (
-                            tile_k + Int32(sub * self.group_size)
-                        ) // group_size
+                        if cutlass.const_expr(self.groups_per_tile > 1):
+                            scale_row = (
+                                tile_k >> Int32(self.group_size.bit_length() - 1)
+                            ) + Int32(sub)
+                        else:
+                            scale_row = scale_row_of_tile(
+                                tile_k >> Int32(self.bK.bit_length() - 1),
+                                scale_row_mul,
+                            )
                         gS = cute.make_tensor(
                             cute.domain_offset(
                                 (scale_row, global_n0), mScales
