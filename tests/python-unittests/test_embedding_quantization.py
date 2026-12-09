@@ -127,7 +127,7 @@ def _writer_under_test(monkeypatch, reduced_vocab_calls=None):
     reduced_vocab_calls = [] if reduced_vocab_calls is None else reduced_vocab_calls
     checkpoint_utils = _load_repo_module(
         "tensorrt_edgellm/checkpoint/checkpoint_utils.py",
-        "checkpoint_utils_writer_under_test")
+        "tensorrt_edgellm.checkpoint.checkpoint_utils_writer_under_test")
     monkeypatch.setattr(checkpoint_utils, "build_runtime_llm_config_dict",
                         lambda *_args, **_kwargs: {})
 
@@ -140,6 +140,7 @@ def _writer_under_test(monkeypatch, reduced_vocab_calls=None):
     safetensors_io.save_file = save_file
     chat_template = ModuleType("tensorrt_edgellm.chat_template")
     chat_template.write_chat_template = lambda *_args: None
+    chat_template.provider_compat_dir = lambda *_args: None
     vocab_package = ModuleType("tensorrt_edgellm.vocab_reduction")
     vocab_package.__path__ = []
     vocab_export = ModuleType("tensorrt_edgellm.vocab_reduction.onnx_export")
@@ -225,7 +226,7 @@ def test_runtime_artifact_writer_keeps_positional_arguments(
 def test_embedding_quantization_modes_are_mutually_exclusive():
     checkpoint_utils = _load_repo_module(
         "tensorrt_edgellm/checkpoint/checkpoint_utils.py",
-        "checkpoint_utils_under_test")
+        "tensorrt_edgellm.checkpoint.checkpoint_utils_under_test")
 
     with pytest.raises(ValueError, match="mutually exclusive"):
         checkpoint_utils.write_runtime_artifacts(None,
@@ -238,7 +239,7 @@ def test_embedding_quantization_modes_are_mutually_exclusive():
 def test_int8_runtime_artifacts_reject_qwen3_omni():
     checkpoint_utils = _load_repo_module(
         "tensorrt_edgellm/checkpoint/checkpoint_utils.py",
-        "checkpoint_utils_omni_under_test")
+        "tensorrt_edgellm.checkpoint.checkpoint_utils_omni_under_test")
     model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_omni"))
 
     with pytest.raises(ValueError, match="talker runtimes"):
@@ -522,7 +523,7 @@ def test_runtime_artifact_writer_passes_int4_scale_mode(tmp_path, monkeypatch):
 def test_int4_and_int8_embedding_modes_are_mutually_exclusive():
     checkpoint_utils = _load_repo_module(
         "tensorrt_edgellm/checkpoint/checkpoint_utils.py",
-        "checkpoint_utils_int4_under_test")
+        "tensorrt_edgellm.checkpoint.checkpoint_utils_int4_under_test")
 
     with pytest.raises(ValueError, match="mutually exclusive"):
         checkpoint_utils.write_runtime_artifacts(None,

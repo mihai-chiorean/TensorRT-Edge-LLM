@@ -27,8 +27,8 @@ import pytest
 def checkpoint_utils(monkeypatch):
     source = Path(__file__).resolve(
     ).parents[2] / "tensorrt_edgellm" / "checkpoint" / "checkpoint_utils.py"
-    spec = importlib.util.spec_from_file_location("checkpoint_eos_under_test",
-                                                  source)
+    spec = importlib.util.spec_from_file_location(
+        "tensorrt_edgellm.checkpoint.checkpoint_eos_under_test", source)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "__package__", "tensorrt_edgellm.checkpoint")
@@ -42,7 +42,8 @@ def checkpoint_utils(monkeypatch):
         monkeypatch.setitem(sys.modules, name, package)
     for name, functions in {
             "tensorrt_edgellm._safetensors_io": ("save_file", ),
-            "tensorrt_edgellm.chat_template": ("write_chat_template", ),
+            "tensorrt_edgellm.chat_template":
+        ("provider_compat_dir", "write_chat_template"),
             "tensorrt_edgellm.vocab_reduction.onnx_export":
         ("copy_reduced_vocab_artifacts", ),
     }.items():
