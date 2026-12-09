@@ -137,6 +137,7 @@ class SpeculativeConfig:
     draft_model: str = ""
     draft_top_k: Optional[int] = None
     verify_tokens: Optional[int] = None
+    draft_stop_confidence: Optional[float] = None
 
     @classmethod
     def parse(cls,
@@ -160,6 +161,7 @@ class SpeculativeConfig:
                 "model": value.draft_model or None,
                 "draft_top_k": value.draft_top_k,
                 "verify_tokens": value.verify_tokens,
+                "draft_stop_confidence": value.draft_stop_confidence,
             }
         elif isinstance(value, str):
             try:
@@ -175,7 +177,7 @@ class SpeculativeConfig:
 
         supported_keys = {
             "method", "num_speculative_tokens", "model", "draft_top_k",
-            "verify_tokens"
+            "verify_tokens", "draft_stop_confidence"
         }
         unsupported = sorted(set(raw) - supported_keys)
         if unsupported:
@@ -192,6 +194,19 @@ class SpeculativeConfig:
         num_tokens = _optional_int_at_least(raw, "num_speculative_tokens", 1)
         draft_top_k = _optional_int_at_least(raw, "draft_top_k", 1)
         verify_tokens = _optional_int_at_least(raw, "verify_tokens", 2)
+        draft_stop_confidence = raw.get("draft_stop_confidence")
+        if draft_stop_confidence is not None:
+            if (isinstance(draft_stop_confidence, bool)
+                    or not isinstance(draft_stop_confidence, (int, float))
+                    or not 0.0 <= draft_stop_confidence < 1.0):
+                raise ServerConfigError(
+                    "--speculative-config.draft_stop_confidence must be a "
+                    "number in [0, 1)")
+            if method != "mtp":
+                raise ServerConfigError(
+                    "--speculative-config.draft_stop_confidence requires "
+                    "method 'mtp'")
+            draft_stop_confidence = float(draft_stop_confidence)
         draft_model = raw.get("model")
         if draft_model is not None and (not isinstance(draft_model, str)
                                         or not draft_model.strip()):
@@ -207,7 +222,8 @@ class SpeculativeConfig:
                    num_speculative_tokens=num_tokens,
                    draft_model=draft_model or "",
                    draft_top_k=draft_top_k,
-                   verify_tokens=verify_tokens)
+                   verify_tokens=verify_tokens,
+                   draft_stop_confidence=draft_stop_confidence)
 
 
 def _optional_int_at_least(raw: Mapping[str, Any], key: str,

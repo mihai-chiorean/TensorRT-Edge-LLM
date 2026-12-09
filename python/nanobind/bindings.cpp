@@ -294,7 +294,8 @@ public:
         std::unordered_map<std::string, std::string> const& loraWeightsMap, int32_t draftTopK,
         std::optional<int32_t> draftingStep, std::optional<int32_t> proposalTokens, std::optional<int32_t> verifyTokens,
         std::string const& checkpointDir, std::string const& draftCheckpointDir,
-        ContextCacheConfig const& contextCacheConfig, PleRuntimeConfig const& pleConfig, bool hostEmbeddingTables)
+        ContextCacheConfig const& contextCacheConfig, PleRuntimeConfig const& pleConfig, bool hostEmbeddingTables,
+        float draftStopConfidence)
     {
         mPluginHandle = loadEdgellmPluginLib();
         SpecDecodeDraftingConfig draftingConfig;
@@ -302,6 +303,7 @@ public:
         draftingConfig.draftingStep = draftingStep;
         draftingConfig.proposalTokens = proposalTokens;
         draftingConfig.verifyTokens = verifyTokens;
+        draftingConfig.draftStopConfidence = draftStopConfidence;
         DeploymentOptions options{};
         options.engineDir = engineDir;
         options.multimodalEngineDir = multimodalEngineDir;
@@ -697,7 +699,7 @@ public:
         std::string const& schedulingPolicy, std::string const& preemption, int32_t priorityReservedSlots,
         int32_t maxPauseSteps, std::optional<int32_t> draftTopK, std::optional<int32_t> draftingStep,
         std::optional<int32_t> proposalTokens, std::optional<int32_t> verifyTokens,
-        std::string const& draftCheckpointDir, bool hostEmbeddingTables)
+        std::string const& draftCheckpointDir, bool hostEmbeddingTables, float draftStopConfidence)
     {
         scheduler::EngineConfig config;
         config.maxBatchSize = maxBatchSize;
@@ -726,6 +728,7 @@ public:
             draftingConfig.draftingStep = draftingStep;
             draftingConfig.proposalTokens = proposalTokens;
             draftingConfig.verifyTokens = verifyTokens;
+            draftingConfig.draftStopConfidence = draftStopConfidence;
             options.draftingConfig = draftingConfig;
             options.draftCheckpointDir = draftCheckpointDir;
         }
@@ -1511,12 +1514,14 @@ NB_MODULE(_edgellm_runtime, m)
             "Construct for vanilla (non-speculative) decoding")
         .def(py::init<std::string const&, std::string const&, std::unordered_map<std::string, std::string> const&,
                  int32_t, std::optional<int32_t>, std::optional<int32_t>, std::optional<int32_t>, std::string const&,
-                 std::string const&, ContextCacheConfig const&, PleRuntimeConfig const&, bool>(),
+                 std::string const&, ContextCacheConfig const&, PleRuntimeConfig const&, bool, float>(),
             py::arg("engine_dir"), py::arg("multimodal_engine_dir"), py::arg("lora_weights_map"),
             py::arg("draft_top_k"), py::arg("draft_step"), py::arg("proposal_tokens"), py::arg("verify_tokens"),
             py::arg("checkpoint_dir") = "", py::arg("draft_checkpoint_dir") = "",
             py::arg("context_cache_config") = ContextCacheConfig{}, py::arg("ple_config") = PleRuntimeConfig{},
-            py::arg("host_embedding_tables") = false, "Construct for speculative decoding")
+            py::arg("host_embedding_tables") = false, py::arg("draft_stop_confidence") = 0.0F,
+            "Construct for speculative decoding. draft_stop_confidence: Gemma4 MTP tree drafting stops a round's "
+            "draft once the product of its top-1 probabilities falls below this value; 0 disables.")
         .def("handle_request", &PyLLMRuntime::handleRequest, py::arg("request"),
             py::call_guard<py::gil_scoped_release>(), "Process a generation request and return the response")
         .def_prop_ro("unavailable_reason", &PyLLMRuntime::unavailableReason)
@@ -1703,7 +1708,7 @@ NB_MODULE(_edgellm_runtime, m)
                  std::string const&, ContextCacheConfig const&, int32_t, int32_t, int32_t, bool,
                  PleRuntimeConfig const&, std::string const&, int32_t, int32_t, std::string const&, std::string const&,
                  int32_t, int32_t, std::optional<int32_t>, std::optional<int32_t>, std::optional<int32_t>,
-                 std::optional<int32_t>, std::string const&, bool>(),
+                 std::optional<int32_t>, std::string const&, bool, float>(),
             py::arg("engine_dir"), py::arg("multimodal_engine_dir") = "",
             py::arg("lora_weights_map") = std::unordered_map<std::string, std::string>{},
             py::arg("checkpoint_dir") = "", py::arg("context_cache_config") = ContextCacheConfig{},
@@ -1715,13 +1720,15 @@ NB_MODULE(_edgellm_runtime, m)
             py::arg("draft_top_k") = py::none(), py::arg("draft_step") = py::none(),
             py::arg("proposal_tokens") = py::none(), py::arg("verify_tokens") = py::none(),
             py::arg("draft_checkpoint_dir") = "", py::arg("host_embedding_tables") = false,
+            py::arg("draft_stop_confidence") = 0.0F,
             "ifb_scheduling_mode: auto | mixed | prefillFirst | singleCohort; scheduling_policy: fcfs | priority; "
             "preemption: none | pause (pause requires scheduling_policy=priority and the mixed mode); "
             "max_num_tokens / max_chunk_tokens: mixed-step budgets, 0 for the engine-derived default; "
             "priority_reserved_slots: slots kept for requests with priority < 0 (requires "
             "scheduling_policy=priority); max_pause_steps: under preemption=pause, the most steps in a row a "
             "request stays paused, 0 for no limit. Speculative deployments pass their drafting shape "
-            "(draft_top_k and the rest, as LLMRuntime's speculative constructor takes them). Raises ValueError "
+            "(draft_top_k and the rest, with draft_stop_confidence, as LLMRuntime's speculative constructor takes "
+            "them). Raises ValueError "
             "when the deployment cannot serve the configuration.")
         .def("submit", &PyRequestEngine::submit, py::arg("request"), py::call_guard<py::gil_scoped_release>(),
             "Queue a request. Returns immediately with a RequestHandle; raises SubmitError when refused.")

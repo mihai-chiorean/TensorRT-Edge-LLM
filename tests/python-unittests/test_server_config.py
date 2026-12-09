@@ -324,11 +324,32 @@ def test_native_mtp_uses_base_checkpoint():
     '{"method":"mtp","num_speculative_tokens":3,"draft_top_k":2,'
     '"verify_tokens":7}',
     '{"method":"eagle3","model":"org/draft-ckpt"}',
+    '{"method":"mtp","draft_top_k":2,"draft_stop_confidence":0.4}',
 ])
 def test_speculative_config_parse_is_idempotent(payload):
     """LLM.__init__ re-parses whatever parse_server_config already produced."""
     once = SpeculativeConfig.parse(payload)
     assert SpeculativeConfig.parse(once) == once
+
+
+def test_speculative_config_reads_draft_stop_confidence():
+    spec = SpeculativeConfig.parse(
+        '{"method":"mtp","draft_top_k":2,"draft_stop_confidence":0.4}')
+    assert spec.draft_stop_confidence == 0.4
+    assert SpeculativeConfig.parse(
+        '{"method":"mtp"}').draft_stop_confidence is None
+
+
+@pytest.mark.parametrize("payload", [
+    '{"method":"mtp","draft_stop_confidence":1.0}',
+    '{"method":"mtp","draft_stop_confidence":-0.1}',
+    '{"method":"mtp","draft_stop_confidence":"0.4"}',
+    '{"method":"mtp","draft_stop_confidence":true}',
+    '{"method":"eagle3","model":"org/draft-ckpt","draft_stop_confidence":0.4}',
+])
+def test_speculative_config_rejects_bad_draft_stop_confidence(payload):
+    with pytest.raises(ServerConfigError, match="draft_stop_confidence"):
+        SpeculativeConfig.parse(payload)
 
 
 def test_speculative_config_still_rejects_a_blank_draft_model():

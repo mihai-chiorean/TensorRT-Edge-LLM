@@ -175,7 +175,7 @@ bundles, and is refused for Qwen3-Omni models.
 ## Speculative Decoding
 
 `--speculative-config` accepts `method`, `model`, `num_speculative_tokens`,
-`draft_top_k`, and `verify_tokens`; a value that disagrees with the matching
+`draft_top_k`, `verify_tokens`, and `draft_stop_confidence`; a value that disagrees with the matching
 flag (`--draft-top-k`, `--spec-verify-tokens`, `--spec-draft-step` or
 `--spec-proposal-tokens`) is rejected. The base, draft, and auxiliary model components are
 built and cached as one paired runtime. When omitted, the server reads the
@@ -187,6 +187,13 @@ with one additional base-verification token. `draft_top_k` and `verify_tokens`
 set the tree fanout and verify-node count; they take precedence over
 `--draft-top-k` and `--spec-verify-tokens`. For DFlash, `verify_tokens` also
 sizes the base engine when `--max-spec-verify-tokens` is not set.
+
+Gemma 4 MTP with tree drafting (`draft_top_k` above 1) also accepts
+`draft_stop_confidence`, a number in [0, 1) that defaults to 0 (off). A round
+stops drafting once the product of the draft's top-1 probabilities falls below
+it, but never before the draft holds enough candidates to fill `verify_tokens`.
+The base model verifies the shorter draft as it does a full one, so greedy
+output does not change; only the number of draft steps per round does.
 
 EAGLE3 example:
 

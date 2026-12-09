@@ -1395,6 +1395,7 @@ class LLM:
                                         options.max_batch_size)
         spec_method = options.spec_type
         num_speculative_tokens = None
+        self._draft_stop_confidence = 0.0
         if speculative_config:
             from ..config import SpeculativeConfig
             from .engine_layout import is_prebuilt_engine_tree
@@ -1405,6 +1406,8 @@ class LLM:
                 draft_top_k = spec.draft_top_k
             if spec.verify_tokens is not None:
                 verify_tokens = spec.verify_tokens
+            if spec.draft_stop_confidence:
+                self._draft_stop_confidence = spec.draft_stop_confidence
             options = replace(options,
                               spec_type=spec.method,
                               draft_model_dir=spec.draft_model)
@@ -1546,6 +1549,11 @@ class LLM:
                 self._proposal_tokens,
                 self._verify_tokens,
             )
+        # Passed only when set, so a runtime without the option keeps loading.
+        draft_stop = {}
+        if speculative and getattr(self, "_draft_stop_confidence", 0.0):
+            draft_stop = dict(
+                draft_stop_confidence=self._draft_stop_confidence)
         if speculative and not self._use_ifb():
             self._runtime = self._rt.LLMRuntime(
                 engine_dir=self._engine_dir,
@@ -1560,6 +1568,7 @@ class LLM:
                 context_cache_config=context_cache_config,
                 ple_config=ple_config,
                 **residency,
+                **draft_stop,
             )
         elif self._use_ifb():
             # In-flight batching: the engine owns the runtime and the one
@@ -1578,6 +1587,7 @@ class LLM:
                     proposal_tokens=self._proposal_tokens,
                     verify_tokens=self._verify_tokens,
                     draft_checkpoint_dir=self._draft_checkpoint_dir,
+                    **draft_stop,
                 )
             try:
                 self._engine = self._rt.RequestEngine(
