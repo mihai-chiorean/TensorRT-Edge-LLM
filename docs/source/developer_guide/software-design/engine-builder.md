@@ -381,7 +381,7 @@ for example a Jetson AGX Orin for a Jetson Orin Nano (both SM 8.7), and pass `--
 to `llm_build` or `visual_build`:
 
 ```bash
-./build/examples/llm/llm_build \
+./build/bin/llm_build \
   --onnxDir=onnx_models/qwen2.5-0.5b \
   --engineDir=engines/qwen2.5-0.5b \
   --maxBatchSize=1 \
