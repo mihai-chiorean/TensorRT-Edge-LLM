@@ -87,6 +87,39 @@ def test_base_identity_refuses_symlinks(tmp_path):
         lora_package.compute_base_identity(str(llm))
 
 
+def test_base_identity_ignores_the_trt_rtx_runtime_cache(tmp_path):
+    llm = _engine(tmp_path)
+    lora_package.write_base_identity(str(llm))
+    (llm / "runtime.rtxcache").write_bytes(b"written at shutdown")
+
+    lora_package.read_base_identity(str(llm), verify="full")
+    assert "runtime.rtxcache" not in [
+        entry["path"]
+        for entry in lora_package.compute_base_identity(str(llm))["files"]
+    ]
+
+
+def test_identity_that_lists_the_runtime_cache_still_verifies(tmp_path):
+    llm = _engine(tmp_path)
+    (llm / "runtime.rtxcache").write_bytes(b"warm cache")
+    identity = lora_package.compute_base_identity(str(llm))
+    cache_entry = {
+        "path": "runtime.rtxcache",
+        "size": 10,
+        "sha256": "0" * 64,
+    }
+    files = sorted(identity["files"] + [cache_entry],
+                   key=lambda entry: entry["path"])
+    legacy = dict(identity, files=files, digest=lora_package._digest(files))
+    (llm / lora_package.BASE_IDENTITY_FILE).write_text(json.dumps(legacy))
+
+    (llm / "runtime.rtxcache").write_bytes(b"rewritten at shutdown")
+    assert lora_package.read_base_identity(
+        str(llm), verify="full")["digest"] == legacy["digest"]
+    (llm / "runtime.rtxcache").unlink()
+    lora_package.read_base_identity(str(llm), verify="full")
+
+
 def test_read_base_identity_checks_sizes_then_hashes(tmp_path):
     llm = _engine(tmp_path)
     lora_package.write_base_identity(str(llm))

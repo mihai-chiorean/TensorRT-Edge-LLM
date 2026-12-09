@@ -44,6 +44,9 @@ SUPPORTED_PROCESSING_SCHEMAS = frozenset({1})
 
 WEIGHTS_FILE = "processed_adapter_model.safetensors"
 LORA_WEIGHTS_DIR = "lora_weights"
+# Written by the TRT-RTX runtime next to each engine and rewritten at shutdown
+# (RtxRuntimeCache::resolveCachePath), so it is not part of the base.
+RUNTIME_CACHE_FILE = "runtime.rtxcache"
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 _FACTOR_SUFFIXES = (".lora_A.weight", ".lora_B.weight")
 _CHUNK = 16 * 1024 * 1024
@@ -96,6 +99,8 @@ def _identity_files(engine_dir: str) -> Dict[str, int]:
                     f"symlink in engine directory: {path}; the base identity "
                     "must describe real files")
         for name in names:
+            if name == RUNTIME_CACHE_FILE:
+                continue
             if rel_root == "." and (name == BASE_IDENTITY_FILE or
                                     (name.startswith(".edgellm-")
                                      and name.endswith(".tmp"))):
@@ -235,7 +240,15 @@ def read_base_identity(engine_dir: str,
     paths = [entry["path"] for entry in files]
     if paths != sorted(set(paths)):
         raise ValueError(f"{path}: file entries must be unique and sorted")
-    recorded = {entry["path"]: entry for entry in files}
+    # An identity written while the runtime cache was still listed keeps it
+    # under its digest; the cache is not compared, so such packages verify.
+    paths = [
+        rel for rel in paths if rel.rsplit("/", 1)[-1] != RUNTIME_CACHE_FILE
+    ]
+    recorded = {
+        entry["path"]: entry
+        for entry in files if entry["path"] in set(paths)
+    }
     present = _identity_files(engine_dir)
     for rel in sorted(set(recorded) | set(present)):
         if rel not in present:
