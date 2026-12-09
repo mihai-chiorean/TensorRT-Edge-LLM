@@ -368,6 +368,236 @@ def test_load_image_buffers_rejects_image_only_request_over_profile(
             lambda: limits)
 
 
+# Gemma 4 E4B visual engine built with --max-image-tokens 560
+# --max-image-tokens-per-image 560 --min-image-tokens 4.
+_GEMMA4_LIMITS = {
+    "model_type": "gemma4_vision",
+    "min_image_tokens": 4,
+    "max_image_tokens": 560,
+    "max_image_tokens_per_image": 560,
+    "max_cu_seqlen_groups": 560,
+    "patch_size": 16,
+    "pooling_kernel_size": 3,
+}
+
+
+def _gemma4_image(width, height):
+    data = base64.b64encode(_png_bytes(width, height)).decode()
+    return {
+        "type": "image_url",
+        "image_url": {
+            "url": f"data:image/png;base64,{data}"
+        }
+    }
+
+
+class _BytesImageRuntime:
+
+    @staticmethod
+    def load_image_from_bytes(data):
+        return SimpleNamespace(data=data)
+
+
+def _gemma4_load(images, limits):
+    return _engine()._load_image_buffers(
+        _BytesImageRuntime,
+        [{
+            "role": "user",
+            "content": images + [{
+                "type": "text",
+                "text": "Describe."
+            }]
+        }], lambda: pytest.fail("image-only requests must not use video "
+                                "routing"), lambda: limits)
+
+
+@pytest.mark.parametrize("height,width,expected", [
+    (224, 224, (896, 896)),
+    (448, 644, (728, 1064)),
+    (1080, 1920, (672, 1176)),
+    (64, 64, (896, 896)),
+    (100, 6000, (112, 6888)),
+    (6000, 100, (6888, 112)),
+    (896, 896, (896, 896)),
+    (500, 700, (728, 1008)),
+])
+def test_gemma4_resize_target_matches_runner_goldens(height, width, expected):
+    """The server port of gemma4ResizeTarget reproduces the C++ regression
+    pins in unittests/cpp/multimodal/resizeTargetTests.cpp."""
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    assert vs._gemma4_resize_target(height, width, 256, 4, 14) == expected
+
+
+@pytest.mark.parametrize("width,height,tokens", [
+    (640, 480, 540),
+    (640, 320, 528),
+    (480, 480, 529),
+    (1920, 1080, 527),
+])
+def test_gemma4_image_token_estimate(width, height, tokens):
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    assert vs.estimate_image_tokens_for_size(width, height, "gemma4",
+                                             _GEMMA4_LIMITS) == tokens
+
+
+def test_gemma4_estimate_clamps_per_image_cap_to_engine_total():
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    limits = dict(_GEMMA4_LIMITS,
+                  max_image_tokens=280,
+                  max_image_tokens_per_image=560)
+    assert vs.estimate_image_tokens_for_size(1920, 1080, "gemma4",
+                                             limits) <= 280
+
+
+def test_gemma4_unresized_image_over_per_image_cap_is_rejected():
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    with pytest.raises(vs.VisualProfileCapacityError,
+                       match="per-image maximum of 560"):
+        vs.estimate_image_tokens_for_size(1920,
+                                          1152,
+                                          "gemma4",
+                                          _GEMMA4_LIMITS,
+                                          do_resize=False)
+    with pytest.raises(ValueError, match="48-aligned"):
+        vs.estimate_image_tokens_for_size(100,
+                                          100,
+                                          "gemma4",
+                                          _GEMMA4_LIMITS,
+                                          do_resize=False)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_gemma4_images_over_visual_profile_are_rejected(count):
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    images = [_gemma4_image(640, 480)] * count
+    with pytest.raises(vs.VisualProfileCapacityError) as error:
+        _gemma4_load(images, _GEMMA4_LIMITS)
+    assert str(error.value) == (
+        f"request has {count} images needing {540 * count} visual tokens, "
+        "over the visual engine's maximum of 560 (max_image_tokens=560); "
+        "send fewer images, or rebuild the visual engine with a larger "
+        "--max-image-tokens")
+
+
+def test_gemma4_images_within_visual_profile_are_loaded():
+    images = [_gemma4_image(640, 480), _gemma4_image(640, 320)]
+    assert len(_gemma4_load(images[:1], _GEMMA4_LIMITS)) == 1
+    # 540 + 528 tokens fit an engine built with --max-image-tokens 1120.
+    limits = dict(_GEMMA4_LIMITS,
+                  max_image_tokens=1120,
+                  max_cu_seqlen_groups=1120)
+    assert len(_gemma4_load(images, limits)) == 2
+
+
+def test_gemma4_image_count_over_runner_maximum_is_rejected():
+    from tensorrt_edgellm.server.media import video_sampling as vs
+
+    # Gemma4ViTRunner accepts max_image_tokens // min_image_tokens images.
+    limits = dict(_GEMMA4_LIMITS, min_image_tokens=280)
+    images = [_gemma4_image(48, 48)] * 3
+    with pytest.raises(vs.VisualProfileCapacityError,
+                       match="request has 3 images, over the visual engine's "
+                       "maximum of 2 images per request"):
+        _gemma4_load([dict(image, do_resize=False) for image in images],
+                     limits)
+
+
+def test_gemma4_visual_limits_read_pooling_kernel(tmp_path):
+    eng = _engine()
+    visual = tmp_path / "gemma4" / "visual"
+    visual.mkdir(parents=True)
+    (visual / "config.json").write_text(
+        json.dumps({
+            "model_type": "gemma4_vision",
+            "vision_config": {
+                "patch_size": 16,
+                "pooling_kernel_size": 3
+            },
+            "builder_config": {
+                "min_image_tokens": 4,
+                "max_image_tokens": 560,
+                "max_image_tokens_per_image": 560,
+            },
+        }))
+    (visual / "preprocessor_config.json").write_text(
+        json.dumps({
+            "image_processor_type": "Gemma4ImageProcessor",
+            "patch_size": 16,
+        }))
+    llm = eng.LLM.__new__(eng.LLM)
+    llm._media_dir = str(tmp_path / "gemma4")
+
+    limits = llm._video_frame_limits()
+    assert limits["pooling_kernel_size"] == 3
+    assert limits["patch_size"] == 16
+
+
+def test_gemma4_visual_limits_fall_back_to_vision_config(tmp_path):
+    """Without the processor fields the runner reads vision_config, so a
+    patch-14, pool-4 checkpoint keeps its 56-pixel grid."""
+    eng = _engine()
+    visual = tmp_path / "gemma4" / "visual"
+    visual.mkdir(parents=True)
+    (visual / "config.json").write_text(
+        json.dumps({
+            "model_type": "gemma4_vision",
+            "vision_config": {
+                "patch_size": 14,
+                "pooling_kernel_size": 4
+            },
+            "builder_config": {
+                "min_image_tokens": 4,
+                "max_image_tokens": 256,
+                "max_image_tokens_per_image": 256,
+            },
+        }))
+    (visual / "preprocessor_config.json").write_text("{}")
+    llm = eng.LLM.__new__(eng.LLM)
+    llm._media_dir = str(tmp_path / "gemma4")
+
+    limits = llm._video_frame_limits()
+    assert (limits["patch_size"], limits["pooling_kernel_size"]) == (14, 4)
+    from tensorrt_edgellm.server.media import video_sampling as vs
+    assert vs.estimate_image_tokens_for_size(224,
+                                             224,
+                                             "gemma4",
+                                             limits,
+                                             do_resize=False) == 16
+
+
+def test_gemma4_images_over_visual_profile_return_413(client_and_llm):
+    client, llm = client_and_llm
+
+    def prepare(messages, params, **_kwargs):
+        return _engine()._load_image_buffers(_BytesImageRuntime, messages,
+                                             lambda: "qwen",
+                                             lambda: _GEMMA4_LIMITS)
+
+    llm._make_generation_request = prepare
+    response = client.post("/v1/chat/completions",
+                           json={
+                               "messages": [{
+                                   "role":
+                                   "user",
+                                   "content": [
+                                       _gemma4_image(640, 480),
+                                       _gemma4_image(640, 320), {
+                                           "type": "text",
+                                           "text": "Describe."
+                                       }
+                                   ]
+                               }]
+                           })
+    assert response.status_code == 413
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "messages"
+    assert error["message"].startswith(
+        "request has 2 images needing 1068 visual tokens, over the visual "
+        "engine's maximum of 560")
+    assert ".cpp" not in error["message"]
+
+
 def test_load_image_buffers_nemotron_minimum():
     # A Nemotron video buffer is built and its EVS token estimate is honored
     # against the request-wide engine minimum (no cu_seqlens binding).

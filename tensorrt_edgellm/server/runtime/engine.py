@@ -90,6 +90,8 @@ _CONTEXT_CACHE_POOL_FIELDS = ("base_kv_pages", "recurrent_snapshots",
                               "partial_kv_snapshots", "swa_kv_pages")
 _QWEN_VISUAL_MODEL_TYPES = ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5",
                             "qwen3_omni", "cosmos3_edge_vision")
+# Visual model types served by Gemma4ViTRunner (image-only; no video path).
+_GEMMA4_VIT_MODEL_TYPES = ("gemma4", "gemma4_vision")
 
 
 def _context_cache_counters(cc) -> Dict[str, Any]:
@@ -1826,6 +1828,17 @@ class LLM:
             if temporal_patch_size is None:
                 temporal_patch_size = (1 if cfg.get("model_type")
                                        == "cosmos3_edge_vision" else 2)
+            patch_size = pre.get("patch_size", 0)
+            pooling_kernel_size = 0
+            if cfg.get("model_type") in _GEMMA4_VIT_MODEL_TYPES:
+                # Same precedence as Gemma4ViTRunner::validateAndFillConfig:
+                # image processor, then vision_config, then the defaults.
+                vision_config = cfg.get("vision_config") or {}
+                patch_size = pre.get("patch_size",
+                                     vision_config.get("patch_size", 16))
+                pooling_kernel_size = pre.get(
+                    "pooling_kernel_size",
+                    vision_config.get("pooling_kernel_size", 3))
             limits = {
                 "model_type":
                 cfg.get("model_type", ""),
@@ -1838,9 +1851,11 @@ class LLM:
                 "max_cu_seqlen_groups":
                 int(builder.get("max_cu_seqlen_groups", 0)),
                 "patch_size":
-                int(pre.get("patch_size", 0)),
+                int(patch_size),
                 "merge_size":
                 int(pre.get("merge_size", 0)),
+                "pooling_kernel_size":
+                int(pooling_kernel_size),
                 "temporal_patch_size":
                 int(temporal_patch_size),
                 "max_image_tokens_checkpoint":
@@ -3409,8 +3424,9 @@ def _load_image_buffers(rt_module,
         family = video_family_fn()
     else:
         model_type = limits.get("model_type", "")
-        family = _visual_model_family(model_type)
-        if family not in ("internvl", "muse", "qwen", "lfm3"):
+        family = ("gemma4" if model_type in _GEMMA4_VIT_MODEL_TYPES else
+                  _visual_model_family(model_type))
+        if family not in ("internvl", "muse", "qwen", "lfm3", "gemma4"):
             # Image-only runners with different resize rules retain their C++
             # validation until a matching server-side estimator is available.
             family = "qwen"
@@ -3440,7 +3456,12 @@ def _load_image_buffers(rt_module,
     # cu_seqlens binding): use builder-recorded capacity or derive it from the
     # current component profile.
     cu_budget = None
-    if limits and family != "internvl":
+    if limits and family == "gemma4":
+        # Gemma4ViTRunner's maxNumImages.
+        cu_budget = max(
+            1, limits["max_image_tokens"] //
+            max(1, limits.get("min_image_tokens", 1)))
+    elif limits and family != "internvl":
         cu_budget = (limits.get("max_cu_seqlen_groups")
                      or limits["max_image_tokens"] //
                      max(1, limits.get("min_image_tokens", 1)))
@@ -3523,10 +3544,30 @@ def _load_image_buffers(rt_module,
     # Only image-only overflows map to HTTP 413; video paths still raise 400.
     capacity_error = (VisualProfileCapacityError
                       if image_sources and not has_video else ValueError)
+    n_images = sum(1 for item in items
+                   if item.get("type") in ("image", "image_url"))
+    images_text = f"{n_images} image" + ("" if n_images == 1 else "s")
+    if family == "gemma4" and cu_budget is not None and cu_budget < 0:
+        max_images = cu_budget + n_images
+        raise capacity_error(
+            f"request has {images_text}, over the visual "
+            f"engine's maximum of {max_images} images per request; send "
+            "fewer images")
     if cu_budget is not None and cu_budget < 0:
         raise capacity_error(
             "request media exceed the visual engine's cu_seqlens capacity; "
             "reduce the media count")
+    if budget is not None and budget < 0 and not has_video:
+        # Gemma 4 resizes every image to its per-image budget, so the count
+        # is exact and smaller images do not help.
+        exact = family == "gemma4"
+        needed = f"{image_upper}" if exact else f"an estimated {image_upper}"
+        remedy = "fewer images" if exact else "fewer or smaller images"
+        raise capacity_error(
+            f"request has {images_text} needing {needed} visual tokens, over "
+            f"the visual engine's maximum of {limits['max_image_tokens']} "
+            f"(max_image_tokens={limits['max_image_tokens']}); send {remedy}, "
+            "or rebuild the visual engine with a larger --max-image-tokens")
     if budget is not None and budget < 0:
         estimated_tokens = image_upper + video_tokens
         raise capacity_error(

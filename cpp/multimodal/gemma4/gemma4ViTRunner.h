@@ -83,6 +83,12 @@ private:
     void imagePreprocess(rt::LLMGenerationRequest const& request, std::vector<ImageGrid>& imageGrids,
         std::vector<int64_t>& imageTokenLengths, std::vector<int64_t>& numImages, cudaStream_t stream);
 
+    //! \brief Soft tokens one image yields after the runner's resize.
+    int64_t imageSoftTokens(rt::imageUtils::ImageData const& image) const;
+
+    //! \brief Throw an EDGELLM_INPUT_TOO_LONG error when the request's images exceed the engine profile.
+    void checkRequestCapacity(rt::LLMGenerationRequest const& request) const;
+
     //! \brief Compute token lengths from image dimensions without GPU pixel work.
     void imagePreprocessTokenLengthsOnly(rt::LLMGenerationRequest const& request,
         std::vector<int64_t>& imageTokenLengths, std::vector<int64_t>& numImages);
