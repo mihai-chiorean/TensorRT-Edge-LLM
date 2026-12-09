@@ -105,10 +105,6 @@ void TestXQATreeAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, 
 
     int32_t smVersion = getSMVersion();
     applyThorSMRenumberWAR(smVersion);
-    if (useFp8Cache && smVersion < 89)
-    {
-        GTEST_SKIP() << "Skipping FP8 KV cache tests: requires SM >= 89, but got SM " << smVersion;
-    }
     bool const usePagedKVCache = tokensPerPage > 0;
     int32_t const resolvedKvCacheCapacity = kvCacheCapacity > 0 ? kvCacheCapacity : kvSequenceLength;
     ASSERT_GE(resolvedKvCacheCapacity, kvSequenceLength);
@@ -1585,10 +1581,6 @@ void runXQATreeAttentionBenchmark(trt_edgellm::DataType kvDataType, char const* 
 
     int32_t smVersion = getSMVersion();
     applyThorSMRenumberWAR(smVersion);
-    if (kvDataType == DataType::kFP8 && smVersion < 89)
-    {
-        GTEST_SKIP() << "Skipping FP8 XQA tree attention benchmark: requires SM >= 89, but got SM " << smVersion;
-    }
     ASSERT_TRUE(trt_edgellm::canCompileXQAKernel(
         shape.numQHeads, shape.numKVHeads, shape.headSize, smVersion, DataType::kHALF, kvDataType))
         << "No compatible XQA kernel for SM " << smVersion << " paged_kv=" << usePagedKVCache;
@@ -2172,10 +2164,6 @@ void runPaddedTreePhysicalKvExtentTest(
     int32_t smVersion = getSMVersion();
     applyThorSMRenumberWAR(smVersion);
     constexpr DataType kCACHE_TYPE = std::is_same_v<CacheT, half> ? DataType::kHALF : DataType::kFP8;
-    if (kCACHE_TYPE == DataType::kFP8 && smVersion < 89)
-    {
-        GTEST_SKIP() << "FP8 KV cache requires SM89 or newer";
-    }
     ASSERT_TRUE(
         trt_edgellm::canCompileXQAKernel(kNumQHeads, kNumKVHeads, kHeadSize, smVersion, DataType::kHALF, kCACHE_TYPE));
     ASSERT_TRUE(trt_edgellm::loadXQAJitKernelForTest(smVersion, DataType::kHALF, kCACHE_TYPE, kHeadSize, kNumQHeads,
