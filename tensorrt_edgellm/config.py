@@ -3371,6 +3371,7 @@ def _parse_declared_quant(model_dir: str,
             return QuantConfig(
                 quant_type=QUANT_INT4_AWQ_MODELOPT,
                 group_size=int(q.get("group_size", 128)),
+                kv_cache_quant=_detect_llm_kv_cache_fp8(model_dir),
                 excluded=excluded,
             )
         if algo == "MIXED_PRECISION":
@@ -3439,6 +3440,7 @@ def _parse_declared_quant(model_dir: str,
             return QuantConfig(
                 quant_type=QUANT_INT4_AWQ_MODELOPT,
                 group_size=int(qc.get("group_size", 128)),
+                kv_cache_quant=_detect_llm_kv_cache_fp8(model_dir),
                 excluded=_effective_excluded_modules(
                     model_dir,
                     _scope_exclusions(list(qc.get("ignore", [])),
