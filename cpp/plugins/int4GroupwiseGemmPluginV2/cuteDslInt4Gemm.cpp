@@ -234,7 +234,8 @@ int32_t cuteDslInt4GemmLaunch(CuteDslInt4Variant const& v, void const* A, void c
 {
     bool const isG32 = groupSize == 32;
     bool const loaded = isG32 ? gLoadedG32 : gLoadedG128;
-    if (!loaded || !cuteDslInt4GroupSizeSupported(groupSize) || K % groupSize != 0)
+    if (!loaded || !cuteDslInt4GroupSizeSupported(groupSize) || K % groupSize != 0
+        || (!isG32 && K >= kCuteDslInt4RuntimeGroupMaxK))
     {
         return -1;
     }

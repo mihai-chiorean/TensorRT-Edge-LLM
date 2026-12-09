@@ -388,6 +388,9 @@ std::vector<Int4GemmTestConfig> buildConfigs()
         v.push_back(Int4GemmTestConfig{64, 128, 256, 16, 128, 64, 4, 2, g, 1});  // small low-M split-K shape
     }
     v.push_back(Int4GemmTestConfig{200, 160, 256, 16, 128, 64, 4, 1, 64, 1}); // G64 plus M/N residues
+    // A group size that is not a power of two: three K tiles per scale row.
+    v.push_back(Int4GemmTestConfig{200, 160, 768, 16, 128, 64, 4, 1, 192, 1});
+    v.push_back(Int4GemmTestConfig{64, 128, 768, 16, 128, 64, 4, 2, 192, 1});
 
     // Every (variant, K, group size) the SM87 live-tile table routes, at both ends
     // of its row range. N is cut to two tiles and M is capped: the reference is
