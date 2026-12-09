@@ -329,6 +329,11 @@ int main(int argc, char** argv)
     }
     if (useSafety)
     {
+        if (args.hardwareCompatibility != builder::HardwareCompatibility::kNONE)
+        {
+            LOG_ERROR("--hardware-compatibility is not supported with --safety.");
+            return EXIT_FAILURE;
+        }
         if (safetyArgs.safetyProfiles.empty())
         {
             LOG_ERROR("--safety requires at least one --mss-profile.");

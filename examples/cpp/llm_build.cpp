@@ -519,6 +519,11 @@ int main(int argc, char** argv)
     }
     if (useSafety)
     {
+        if (args.hardwareCompatibility != builder::HardwareCompatibility::kNONE)
+        {
+            LOG_ERROR("--hardware-compatibility is not supported with --safety.");
+            return EXIT_FAILURE;
+        }
         if (args.maxKVPoolPagesSet)
         {
             LOG_ERROR("--max-kv-pool-pages is not supported with --safety; Safety uses contiguous KV cache.");
