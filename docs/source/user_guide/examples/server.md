@@ -448,12 +448,13 @@ visible subdirectory is loaded onto the GPU and gets its own decode CUDA graphs,
 so keep rollback or staging copies of an adapter outside `lora_weights/` (for
 example in a sibling `lora_rollback/` directory).
 Additional sidecars anywhere on disk can be named explicitly with the
-repeatable `--lora-adapter NAME=PATH` flag:
+repeatable `--lora-adapter NAME=PATH` flag. The served engine directory must
+come from a build with a positive `--max-lora-rank` (an `llm_build` option, not
+a `serve` option):
 
 ```bash
-trtedge serve Qwen/Qwen3.5-0.8B \
+tensorrt-edgellm-serve /opt/models/qwen3.5-0.8b-lora-engines \
   --cache-dir /data/edgellm-cache \
-  --max-lora-rank 16 \
   --lora-adapter french=/adapters/fr.safetensors
 ```
 
