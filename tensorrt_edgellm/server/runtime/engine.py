@@ -1252,6 +1252,17 @@ def _verify_lora_adapters(
                 name, "checkpoint-backed bundles are not covered by the "
                 "base identity")
         return adapters
+    if stamp_path:
+        engine_root = os.path.realpath(engine_dir)
+        stamp_parent = os.path.realpath(os.path.dirname(stamp_path))
+        if os.path.commonpath([engine_root, stamp_parent]) == engine_root:
+            # A stamp written inside the identity's tree would make the next
+            # start refuse the unchanged engine as holding an unexpected file.
+            logger.warning(
+                "--cache-dir lies inside the engine directory %s; LoRA base "
+                "identity stamps are disabled and every start rehashes",
+                engine_dir)
+            stamp_path = None
     try:
         base = lora_package.read_base_identity(engine_dir,
                                                verify=verify_mode,

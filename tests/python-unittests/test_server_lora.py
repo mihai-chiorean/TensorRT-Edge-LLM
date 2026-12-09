@@ -1064,6 +1064,21 @@ def test_health_reports_how_the_base_identity_was_verified(
     assert (report["hashed_files"], report["trusted_files"]) == (0, 2)
 
 
+def test_cache_dir_inside_the_engine_tree_keeps_the_next_start_verified(
+        tmp_path, _fake_runtime, monkeypatch):
+    monkeypatch.setattr(lora_package, "_STAMP_SETTLE_NS", -10**12)
+    bundle = _engine_tree(tmp_path, max_lora_rank=16)
+    _adapter(bundle / "llm", "tool", rank=4)
+    cache = bundle / "llm" / "cache"
+
+    LLM(model=str(bundle), cache_dir=str(cache))
+    again = LLM(model=str(bundle), cache_dir=str(cache))
+
+    report = again.lora_base_verification()
+    assert report["verified"] is True
+    assert report["trusted_files"] == 0
+
+
 def test_same_size_engine_swap_is_caught_by_the_default_verification(
         tmp_path, _fake_runtime):
     bundle = _engine_tree(tmp_path, max_lora_rank=16)
