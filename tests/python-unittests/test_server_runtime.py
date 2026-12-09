@@ -1839,6 +1839,30 @@ def test_request_engine_gets_drafting_shape(monkeypatch):
         llm._load_runtime()
 
 
+def test_request_engine_gets_draft_stop_confidence_only_when_set(monkeypatch):
+    # Given a speculative bundle, when the runtime loads without and with a
+    # draft stop confidence, then the request engine receives the option
+    # only when it is set, so a runtime built without it keeps loading.
+    built = {}
+
+    class RequestEngine:
+        resolved_policy = SimpleNamespace(mode="prefillFirst",
+                                          execution="padded")
+
+        def __init__(self, *args, **kwargs):
+            built.clear()
+            built.update(kwargs)
+
+    llm = _speculative_ifb_llm(monkeypatch, RequestEngine)
+    llm._load_runtime()
+    assert "draft_stop_confidence" not in built
+
+    llm = _speculative_ifb_llm(monkeypatch, RequestEngine)
+    llm._draft_stop_confidence = 0.4
+    llm._load_runtime()
+    assert built["draft_stop_confidence"] == 0.4
+
+
 def test_omni_bundle_under_ifb_serves_text_only():
     # The Thinker is a text runtime the engine serves; the speech stack is
     # not loaded and every speech entry point refuses, naming the flag.
