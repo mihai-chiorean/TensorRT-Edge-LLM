@@ -273,9 +273,30 @@ def _find_initializer_from_value(
     return ""
 
 
+def _clustered_lm_head_weight_shape(model) -> "tuple[int, ...] | None":
+    """Return the shape of an ordered-embedding head stored per cluster."""
+    config = getattr(model, "config", None)
+    if not getattr(config, "use_ordered_embeddings", False):
+        return None
+    num_centroids = int(getattr(config, "num_centroids", 0) or 0)
+    vocab_size = int(getattr(config, "vocab_size", 0) or 0)
+    hidden_size = int(getattr(config, "hidden_size", 0) or 0)
+    if num_centroids <= 0 or hidden_size <= 0 or vocab_size % num_centroids:
+        return None
+    return (num_centroids, vocab_size // num_centroids, hidden_size)
+
+
 def _find_lm_head_weight_initializer(onnx_model, model) -> "str | None":
     """Return the ONNX initializer that backs the final LM-head projection."""
     initializers = {init.name: init for init in onnx_model.graph.initializer}
+    clustered_shape = _clustered_lm_head_weight_shape(model)
+    if clustered_shape is not None:
+        clustered_matches = [
+            init.name for init in onnx_model.graph.initializer
+            if tuple(init.dims) == clustered_shape
+        ]
+        if len(clustered_matches) == 1:
+            return clustered_matches[0]
     candidate_shapes = _lm_head_weight_candidate_shapes(model)
     if not candidate_shapes:
         return None

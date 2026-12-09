@@ -279,6 +279,8 @@ tests:
   - tests/python-unittests/test_eagle3_draft_quantization.py
   # Speculative draft export: pre-quantized checkpoint and ONNX precision checks
   - tests/python-unittests/test_spec_draft_precision.py
+  # Gemma 4 MTP assistant: clustered ordered-embedding head and its externalization
+  - tests/python-unittests/test_gemma4_assistant_clustered_head.py
 
   # FP16 MoE plugin tests (softmax + sigmoid-group-topk routing)
   - tests/python-unittests/test_fp16_moe_plugin.py::test_fp16_moe_decode_and_prefill_dynamic_engine
