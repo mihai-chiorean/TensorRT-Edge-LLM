@@ -133,6 +133,30 @@ def is_prebuilt_engine_tree(path: str) -> bool:
         for directory in (path, os.path.join(path, "llm")))
 
 
+def scheduling_batch_size(model: str, requested: int) -> Optional[int]:
+    """Batch size to check in-flight batching options against before startup.
+
+    A pre-built tree is checked against the batch size it was compiled for
+    (None when its config does not record one, which leaves the check to the
+    engine's startup); anything else against ``requested``, the size it will
+    be built for.
+    """
+    for directory in (model, os.path.join(model, "llm")):
+        if not os.path.isdir(directory) or detect_engine_type(
+                directory) == EngineType.UNKNOWN:
+            continue
+        try:
+            with open(runtime_config_path(directory)) as f:
+                value = json.load(f).get("builder_config",
+                                         {}).get("max_batch_size")
+        except (OSError, ValueError, AttributeError):
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+    return requested
+
+
 def _component_dir(root: str, name: str, engine_file: str) -> Optional[str]:
     path = os.path.join(root, name)
     return path if os.path.isfile(os.path.join(path, engine_file)) else None

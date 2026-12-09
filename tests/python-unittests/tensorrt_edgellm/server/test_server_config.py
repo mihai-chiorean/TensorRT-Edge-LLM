@@ -14,6 +14,7 @@
 # limitations under the License.
 """Server launch-contract and parser-registry coverage."""
 
+import json
 import logging
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from tensorrt_edgellm.server.config import (ApiConfig, ContextCacheConfig,
                                             SpeculativeConfig,
                                             parse_server_config)
 from tensorrt_edgellm.server.parsing.reasoning import REASONING_PARSERS
+from tensorrt_edgellm.server.runtime.engine_layout import scheduling_batch_size
 
 
 def test_package_import_does_not_load_export_frameworks(repo_root):
@@ -498,6 +500,34 @@ def test_invalid_ifb_scheduling_combinations_are_refused_while_parsing(
     options with the RequestEngine's own message, naming the requirement."""
     with pytest.raises(ServerConfigError, match=match):
         parse_server_config(["Qwen/Qwen3-0.6B", *argv.split()])
+
+
+def test_pre_built_engine_checks_ifb_options_against_its_compiled_batch(
+        tmp_path, monkeypatch):
+    """Scheduling options of a pre-built engine are checked against the batch
+    size in its config, not the --max-batch-size default."""
+    import tensorrt_edgellm.server.config as server_config
+
+    checked = []
+    monkeypatch.setattr(server_config,
+                        "validate_ifb_scheduling_options",
+                        lambda enabled, options, max_batch_size=None: checked.
+                        append(max_batch_size))
+    llm = tmp_path / "llm"
+    llm.mkdir()
+    (llm / "llm.engine").write_bytes(b"engine")
+    (llm / "config.json").write_text(
+        json.dumps({"builder_config": {
+            "max_batch_size": 4
+        }}))
+
+    parse_server_config([
+        str(tmp_path), "--enable-in-flight-batching", "--scheduling-policy",
+        "priority", "--priority-reserved-slots", "1"
+    ])
+    parse_server_config(["Qwen/Qwen3-0.6B", "--enable-in-flight-batching"])
+    assert checked == [4, 1]
+    assert scheduling_batch_size(str(tmp_path / "missing"), 3) == 3
 
 
 def test_speculative_config_selects_the_mtp_tree_shape():

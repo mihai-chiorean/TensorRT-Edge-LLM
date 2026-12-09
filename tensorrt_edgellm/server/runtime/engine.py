@@ -1436,17 +1436,19 @@ class LLM:
             max_image_tokens=max_image_tokens,
             max_image_tokens_per_image=max_image_tokens_per_image,
         )
+        from .engine_layout import (is_prebuilt_engine_tree,
+                                    scheduling_batch_size)
+
         # Before the build, which can take minutes, against the batch size the
-        # engine is built with (build_options when given).
-        validate_ifb_scheduling_options(enable_in_flight_batching,
-                                        self._ifb_scheduling,
-                                        options.max_batch_size)
+        # engine is built with (build_options when given) or, pre-built, was.
+        validate_ifb_scheduling_options(
+            enable_in_flight_batching, self._ifb_scheduling,
+            scheduling_batch_size(model, options.max_batch_size))
         spec_method = options.spec_type
         num_speculative_tokens = None
         self._draft_stop_confidence = 0.0
         if speculative_config:
             from ..config import SpeculativeConfig
-            from .engine_layout import is_prebuilt_engine_tree
 
             spec = SpeculativeConfig.parse(
                 speculative_config, prebuilt=is_prebuilt_engine_tree(model))

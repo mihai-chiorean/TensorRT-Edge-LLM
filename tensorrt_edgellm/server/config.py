@@ -21,7 +21,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
-from .runtime.engine_layout import is_prebuilt_engine_tree
+from .runtime.engine_layout import (is_prebuilt_engine_tree,
+                                    scheduling_batch_size)
 
 _INT32_MAX = 2**31 - 1
 _INT64_MAX = 2**63 - 1
@@ -421,9 +422,9 @@ class ModelConfig:
                     f"--lora-adapter name {adapter.name!r} was given more "
                     "than once")
             seen.add(adapter.name)
-        validate_ifb_scheduling_options(self.enable_in_flight_batching,
-                                        self.ifb_scheduling_kwargs(),
-                                        self.max_batch_size)
+        validate_ifb_scheduling_options(
+            self.enable_in_flight_batching, self.ifb_scheduling_kwargs(),
+            scheduling_batch_size(self.model, self.max_batch_size))
 
     def ifb_scheduling_kwargs(self) -> Dict[str, Any]:
         return {name: getattr(self, name) for name in IFB_SCHEDULING_DEFAULTS}
