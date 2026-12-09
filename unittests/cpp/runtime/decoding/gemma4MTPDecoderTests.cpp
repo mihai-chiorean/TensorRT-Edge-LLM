@@ -236,6 +236,107 @@ TEST_F(Gemma4MtpAssemblyTest, PenalizesEachVerifyRowAlongItsDraftPath)
     EXPECT_EQ(response.specVerifyCounts[0], 1) << "the penalized chain must be accepted in one round";
 }
 
+//! Tree drafting whose draft stop confidence a test sets before it assembles the deployment.
+class Gemma4MtpDraftStopTest : public Gemma4MtpAssemblyTest
+{
+protected:
+    rt::SpecDecodeDraftingConfig drafting() const override
+    {
+        rt::SpecDecodeDraftingConfig drafting = makeMtpDrafting();
+        drafting.draftTopK = kTreeTopK;
+        drafting.draftStopConfidence = mDraftStopConfidence;
+        return drafting;
+    }
+
+    //! Runs one round over canned forwards and returns the response. The draft answers exactly @p draftForwards
+    //! times, so a round that drafts longer or shorter fails its expectations.
+    rt::LLMGenerationResponse decodeOneRound(int32_t draftForwards, std::vector<int32_t> const& verifyRows)
+    {
+        using ::testing::_;
+        using ::testing::InSequence;
+
+        auto baseEngine = makeEngine();
+        auto draftEngine = makeEngine();
+        auto& base = *baseEngine;
+        auto& draft = *draftEngine;
+        auto runtime = makeRuntime(makeArtifacts(std::move(baseEngine), std::move(draftEngine)));
+        {
+            InSequence forwards;
+            EXPECT_CALL(base, execute(_)).WillOnce(emit({kPrefillToken}));
+            for (int32_t step = 0; step < draftForwards; ++step)
+            {
+                EXPECT_CALL(draft, execute(_)).WillOnce(emit({kDraftTokens[step]}));
+            }
+            EXPECT_CALL(base, execute(_)).WillOnce(emit(verifyRows));
+        }
+        // The prefill's token plus everything this one round can accept.
+        auto const request = makeGreedyRequest("a", draftForwards + 2);
+        rt::LLMGenerationResponse response;
+        EXPECT_TRUE(runtime.handleRequest(request, response, mStream));
+        return response;
+    }
+
+    static constexpr int32_t kTreeTopK{2};
+    static constexpr int32_t kPrefillToken{11};
+    static constexpr int32_t kFreeToken{7};
+    static constexpr int32_t kDraftTokens[kDraftingStep] = {2, 3, 5};
+    //! A substitute row gives its winner a probability near 0.4: one step stays above this, two fall below.
+    static constexpr float kStopAfterTwoSteps{0.3F};
+    //! Three steps stay above this.
+    static constexpr float kNeverStops{0.01F};
+
+    float mDraftStopConfidence{0.0F};
+};
+
+// Given tree drafting with a stop confidence the draft's second step falls below
+// When one round runs
+// Then the draft stops after two of its three steps, and the round accepts the two drafted tokens and the base's
+//      own next token from the tree built on them
+TEST_F(Gemma4MtpDraftStopTest, StopsDraftingOnceThePathConfidenceIsExhausted)
+{
+    using ::testing::ElementsAre;
+    mDraftStopConfidence = kStopAfterTwoSteps;
+
+    // Nodes in score order: the root, the first draft token, the second under it, then the root's runner-up.
+    auto const response = decodeOneRound(2, {kDraftTokens[0], kDraftTokens[1], kFreeToken});
+
+    ASSERT_EQ(response.outputIds.size(), 1U);
+    EXPECT_THAT(response.outputIds[0], ElementsAre(kPrefillToken, kDraftTokens[0], kDraftTokens[1], kFreeToken));
+}
+
+// Given the same draft and a stop confidence its path never falls below
+// When one round runs
+// Then the draft runs all three steps and the whole chain is accepted
+TEST_F(Gemma4MtpDraftStopTest, KeepsDraftingWhileThePathConfidenceHolds)
+{
+    using ::testing::ElementsAre;
+    mDraftStopConfidence = kNeverStops;
+
+    auto const response
+        = decodeOneRound(kDraftingStep, {kDraftTokens[0], kDraftTokens[1], kDraftTokens[2], kFreeToken});
+
+    ASSERT_EQ(response.outputIds.size(), 1U);
+    EXPECT_THAT(response.outputIds[0],
+        ElementsAre(kPrefillToken, kDraftTokens[0], kDraftTokens[1], kDraftTokens[2], kFreeToken));
+}
+
+// Given the substitute model decoded with tree drafting, without and with a stop confidence
+// When the same prompt decodes on each
+// Then both produce the substitute model's continuation: a shortened draft changes no token
+TEST_F(Gemma4MtpDraftStopTest, DecodesAlikeWithAndWithoutAStopConfidence)
+{
+    std::vector<int32_t> const prompt{5, 9, 17, 33, 21};
+    auto const request = makeTokenizedRequest(prompt, kSessionGenerateLength);
+    rt::LLMGenerationResponse const full = decodeBlocking(request);
+
+    mDraftStopConfidence = kStopAfterTwoSteps;
+    rt::LLMGenerationResponse const stopped = decodeBlocking(request);
+
+    ASSERT_EQ(full.outputIds.size(), 1U);
+    EXPECT_EQ(full.outputIds.front(), markovContinuation(prompt, kSessionGenerateLength));
+    EXPECT_EQ(stopped.outputIds, full.outputIds);
+}
+
 } // namespace
 
 // Given a Gemma4 MTP deployment and two prompts

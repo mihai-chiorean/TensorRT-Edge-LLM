@@ -62,6 +62,9 @@ struct SpecDecodeDraftingConfig
     std::optional<int32_t> draftingStep;
     std::optional<int32_t> proposalTokens;
     std::optional<int32_t> verifyTokens;
+    //! Gemma4 MTP tree drafting: stop a round's draft once the product of the draft's top-1 probabilities falls
+    //! below this value. 0 disables.
+    float draftStopConfidence{0.0F};
 
     DSparkSchedulerMode dsparkSchedulerMode{DSparkSchedulerMode::kOff};
     float dsparkConfidenceThreshold{0.0F};
@@ -112,6 +115,7 @@ struct SpecDecodeConfig
     int32_t proposalTokenCount{}; //!< Maximum usable continuation depth, excluding the verification root
     int32_t maxPathLength{};      //!< Maximum root-inclusive accepted path length
     SpecVerifyLayout verifyLayout{SpecVerifyLayout::kChain};
+    float draftStopConfidence{0.0F}; //!< Path confidence below which Gemma4 MTP stops drafting; 0 disables
 
     // --- Jump-forward limits (a mode that cannot jump keeps the plain round's values) ---
     int32_t jumpVerifyTokenCount{}; //!< Verify width of a grafting round, at least verifyTokenCount
@@ -191,6 +195,7 @@ struct DeploymentConfig
 //!       `draftTopK < verifyTokenCount`, `draftTopK <= 8`, and `verifyTokenCount <= 128`
 //!       (`kMAX_SPEC_VERIFY_TREE_TOKENS`, the tree budget shared by every tree verifier and the decode
 //!       attention kernels; unfillable verify nodes become padding)
+//!     - `draftStopConfidence` is in [0, 1) and nonzero only for Gemma4 MTP tree drafting
 //!     - DFlash/JetSpec: `draftSteps == 1`, `draftBlockSize <= maxDraftTokens`, and
 //!       `draftTopK` is candidateTopK: 1 uses the linear-tree fast path while >1 uses branching DDTree.
 //!       Branching DDTree supports `verifyTokenCount <= 128` and accepted path length <= 32;

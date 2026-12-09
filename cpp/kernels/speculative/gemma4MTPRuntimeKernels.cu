@@ -28,6 +28,8 @@ namespace kernel
 namespace
 {
 
+constexpr int32_t kExpSumThreads{256};
+
 __global__ void buildVerifyTokensKernel(int32_t const* __restrict__ seedTokenIds,
     int32_t const* __restrict__ draftTokenIds, int32_t* __restrict__ verifyTokenIds, int32_t draftSteps,
     int32_t verifyTokenCount, int32_t totalElements)
@@ -79,7 +81,58 @@ __global__ void storeDraftTokenKernel(int32_t const* __restrict__ selectedTokenI
     draftTokenIds[batchIdx * draftSteps + step] = selectedTokenIds[batchIdx];
 }
 
+__global__ void topTokenExpSumsKernel(float const* __restrict__ logits, int32_t const* __restrict__ topTokenIds,
+    float* __restrict__ partialSums, int32_t vocabSize, int32_t chunkSize)
+{
+    constexpr int32_t kWarpSize = 32;
+    __shared__ float warpSums[kExpSumThreads / kWarpSize];
+
+    int32_t const batchIdx = blockIdx.y;
+    float const* const row = logits + static_cast<int64_t>(batchIdx) * vocabSize;
+    float const top = row[topTokenIds[batchIdx]];
+    int32_t const begin = blockIdx.x * chunkSize;
+    int32_t const end = min(begin + chunkSize, vocabSize);
+
+    float sum = 0.0F;
+    for (int32_t idx = begin + threadIdx.x; idx < end; idx += blockDim.x)
+    {
+        sum += __expf(row[idx] - top);
+    }
+    for (int32_t offset = kWarpSize / 2; offset > 0; offset /= 2)
+    {
+        sum += __shfl_down_sync(0xffffffffU, sum, offset);
+    }
+    if (threadIdx.x % kWarpSize == 0)
+    {
+        warpSums[threadIdx.x / kWarpSize] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        float blockSum = 0.0F;
+        for (int32_t warp = 0; warp < kExpSumThreads / kWarpSize; ++warp)
+        {
+            blockSum += warpSums[warp];
+        }
+        partialSums[batchIdx * kGemma4MTPExpSumBlocks + blockIdx.x] = blockSum;
+    }
+}
+
 } // namespace
+
+void launchGemma4MTPTopTokenExpSums(float const* logits, int32_t const* topTokenIds, float* partialSums,
+    int32_t batchSize, int32_t vocabSize, cudaStream_t stream)
+{
+    if (batchSize == 0 || vocabSize == 0)
+    {
+        return;
+    }
+
+    int32_t const chunkSize = (vocabSize + kGemma4MTPExpSumBlocks - 1) / kGemma4MTPExpSumBlocks;
+    dim3 const grid(kGemma4MTPExpSumBlocks, batchSize);
+    topTokenExpSumsKernel<<<grid, kExpSumThreads, 0, stream>>>(logits, topTokenIds, partialSums, vocabSize, chunkSize);
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void launchGemma4MTPBuildVerifyTokens(int32_t const* seedTokenIds, int32_t const* draftTokenIds,
     int32_t* verifyTokenIds, int32_t batchSize, int32_t draftSteps, cudaStream_t stream)

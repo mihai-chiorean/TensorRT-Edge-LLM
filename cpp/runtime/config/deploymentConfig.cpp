@@ -663,6 +663,7 @@ std::optional<SpecDecodeDraftingConfig> DeploymentConfig::draftingConfig() const
         result.draftingStep = spec.draftSteps;
     }
     result.verifyTokens = spec.verifyTokenCount;
+    result.draftStopConfidence = spec.draftStopConfidence;
     result.dsparkSchedulerMode = spec.dsparkSchedulerMode;
     result.dsparkConfidenceThreshold = spec.dsparkConfidenceThreshold;
     result.dsparkMinProposalLen = spec.dsparkMinProposalLen;
@@ -842,6 +843,7 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
         specConfig.maxPathLength = std::min(proposalTokenCount + 1, verifyTokenCount);
         specConfig.verifyLayout = verifyLayout;
         specConfig.draftBlockSize = draftBlockSize;
+        specConfig.draftStopConfidence = draftingConfig->draftStopConfidence;
         specConfig.dsparkSchedulerMode = draftingConfig->dsparkSchedulerMode;
         specConfig.dsparkConfidenceThreshold = draftingConfig->dsparkConfidenceThreshold;
         specConfig.dsparkMinProposalLen = draftingConfig->dsparkMinProposalLen;
@@ -851,6 +853,11 @@ DeploymentConfig createDeploymentConfig(std::filesystem::path const& baseConfigP
         ELLM_CHECK(
             cfg.base.specDecodeType == SpecDecodeMode::kDSpark || specConfig.dsparkW2Backend == DSparkW2Backend::kAuto,
             "dsparkW2Backend applies only to DSpark deployments");
+        ELLM_CHECK(specConfig.draftStopConfidence >= 0.0F && specConfig.draftStopConfidence < 1.0F,
+            "draftStopConfidence must be in [0, 1).");
+        ELLM_CHECK(specConfig.draftStopConfidence == 0.0F
+                || (cfg.base.specDecodeType == SpecDecodeMode::kGemma4MTP && draftTopK > 1),
+            "draftStopConfidence applies only to Gemma4 MTP tree drafting (draftTopK > 1).");
 
         if (isCachedBlockDraft)
         {
