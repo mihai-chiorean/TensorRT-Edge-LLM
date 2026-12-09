@@ -464,6 +464,75 @@ def _estimate_internvl_image_tokens(width: int, height: int,
     return blocks * block_tokens
 
 
+def _gemma4_resize_target(height: int, width: int, max_tokens_per_image: int,
+                          pooling_kernel_size: int,
+                          patch_size: int) -> Tuple[int, int]:
+    """Port of imageUtils ``gemma4ResizeTarget``; keep the float operations
+    in the same order so both sides pick the same grid."""
+    max_patches = max_tokens_per_image * pooling_kernel_size * pooling_kernel_size
+    target_px = float(max_patches) * patch_size * patch_size
+    factor = math.sqrt(target_px / (float(height) * float(width)))
+    ideal_height = factor * float(height)
+    ideal_width = factor * float(width)
+    side = pooling_kernel_size * patch_size
+
+    def floor_side(value: float) -> int:
+        return int(math.floor(value / float(side))) * side
+
+    def round_side(value: float) -> int:
+        # std::round: halves away from zero (values here are positive).
+        return int(math.floor(value / float(side) + 0.5)) * side
+
+    target_height = floor_side(ideal_height)
+    target_width = floor_side(ideal_width)
+    if target_height == 0 and target_width == 0:
+        raise ValueError(
+            f"image {width}x{height} is too small for the Gemma 4 resize")
+    max_side = (max_patches // (pooling_kernel_size**2)) * side
+    if target_height == 0:
+        target_height = side
+        max_width = min(max_side, floor_side(target_px / target_height))
+        target_width = min(max(round_side(ideal_width), side), max_width)
+    elif target_width == 0:
+        target_width = side
+        max_height = min(max_side, floor_side(target_px / target_width))
+        target_height = min(max(round_side(ideal_height), side), max_height)
+    return target_height, target_width
+
+
+def _gemma4_per_image_tokens(limits: dict) -> int:
+    """Per-image soft-token cap the Gemma 4 runner resizes to: the builder's
+    per-image value, clamped to the engine's total like the runner does."""
+    per_image = int(limits.get("max_image_tokens_per_image", 0))
+    total = int(limits.get("max_image_tokens", 0))
+    if per_image <= 0 or (total and per_image > total):
+        per_image = total
+    return per_image
+
+
+def _estimate_gemma4_image_tokens(width: int, height: int, limits: dict,
+                                  do_resize: bool) -> int:
+    """Soft tokens the Gemma 4 ViT runner produces for one image."""
+    patch = int(limits["patch_size"])
+    kernel = int(limits["pooling_kernel_size"])
+    per_image = _gemma4_per_image_tokens(limits)
+    if do_resize:
+        height, width = _gemma4_resize_target(height, width, per_image, kernel,
+                                              patch)
+    else:
+        side = patch * kernel
+        if width % side or height % side:
+            raise ValueError(f"do_resize=false images must be {side}-aligned, "
+                             f"got {width}x{height}")
+    tokens = (height // patch) * (width // patch) // (kernel * kernel)
+    if per_image and tokens > per_image:
+        raise VisualProfileCapacityError(
+            f"do_resize=false image yields {tokens} visual tokens, over "
+            f"the visual engine's per-image maximum of {per_image}; lower "
+            "the resolution")
+    return tokens
+
+
 def estimate_image_tokens(source: Union[str, bytes],
                           family: str,
                           limits: dict,
@@ -496,6 +565,8 @@ def estimate_image_tokens_for_size(width: int,
     per_image = limits.get("max_image_tokens_per_image", 0)
     if width <= 0 or height <= 0:
         return per_image
+    if family == "gemma4":
+        return _estimate_gemma4_image_tokens(width, height, limits, do_resize)
     if family == "internvl":
         if not do_resize:
             # Raw input skips the C++ grid resize: each tile is one block, so

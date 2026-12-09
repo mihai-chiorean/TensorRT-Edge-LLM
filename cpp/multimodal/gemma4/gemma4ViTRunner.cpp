@@ -330,23 +330,63 @@ void Gemma4ViTRunner::generatePoolingWeights(
     }
 }
 
+int64_t Gemma4ViTRunner::imageSoftTokens(rt::imageUtils::ImageData const& image) const
+{
+    auto [resizedHeight, resizedWidth] = image.doResize
+        ? rt::imageUtils::gemma4ResizeTarget(
+              image.height, image.width, mConfig.maxImageTokensPerImage, mConfig.poolingKernelSize, mConfig.patchSize)
+        : std::make_tuple(image.height, image.width);
+    int64_t const patchHeight = resizedHeight / mConfig.patchSize;
+    int64_t const patchWidth = resizedWidth / mConfig.patchSize;
+    return (patchHeight * patchWidth) / (mConfig.poolingKernelSize * mConfig.poolingKernelSize);
+}
+
+void Gemma4ViTRunner::checkRequestCapacity(rt::LLMGenerationRequest const& request) const
+{
+    int64_t totalImages = 0;
+    int64_t totalSoftTokens = 0;
+    for (auto const& req : request.requests)
+    {
+        for (auto const& image : req.imageBuffers)
+        {
+            int64_t const softTokens = imageSoftTokens(image);
+            if (softTokens > mConfig.maxImageTokensPerImage)
+            {
+                throw std::runtime_error("EDGELLM_INPUT_TOO_LONG: image " + std::to_string(image.width) + "x"
+                    + std::to_string(image.height) + " yields " + std::to_string(softTokens)
+                    + " visual tokens, over the visual engine's per-image maximum of "
+                    + std::to_string(mConfig.maxImageTokensPerImage));
+            }
+            totalSoftTokens += softTokens;
+            ++totalImages;
+        }
+    }
+    if (totalImages > mConfig.maxNumImages)
+    {
+        throw std::runtime_error("EDGELLM_INPUT_TOO_LONG: request has " + std::to_string(totalImages)
+            + " images, over the visual engine's maximum of " + std::to_string(mConfig.maxNumImages)
+            + " images per request; send fewer images");
+    }
+    if (totalSoftTokens > mConfig.maxImageTokens)
+    {
+        throw std::runtime_error("EDGELLM_INPUT_TOO_LONG: request has " + std::to_string(totalImages)
+            + (totalImages == 1 ? " image" : " images") + " needing " + std::to_string(totalSoftTokens)
+            + " visual tokens, over the visual engine's maximum of " + std::to_string(mConfig.maxImageTokens)
+            + " (max_image_tokens=" + std::to_string(mConfig.maxImageTokens) + "); send fewer images");
+    }
+}
+
 void Gemma4ViTRunner::imagePreprocessTokenLengthsOnly(
     rt::LLMGenerationRequest const& request, std::vector<int64_t>& imageTokenLengths, std::vector<int64_t>& numImages)
 {
+    checkRequestCapacity(request);
     int64_t totalSoftTokens = 0;
     for (auto const& req : request.requests)
     {
         int64_t numImage = 0;
         for (auto const& image : req.imageBuffers)
         {
-            auto [resizedHeight, resizedWidth] = image.doResize
-                ? rt::imageUtils::gemma4ResizeTarget(image.height, image.width, mConfig.maxImageTokensPerImage,
-                      mConfig.poolingKernelSize, mConfig.patchSize)
-                : std::make_tuple(image.height, image.width);
-            int64_t const patchHeight = resizedHeight / mConfig.patchSize;
-            int64_t const patchWidth = resizedWidth / mConfig.patchSize;
-            int64_t const softTokens
-                = (patchHeight * patchWidth) / (mConfig.poolingKernelSize * mConfig.poolingKernelSize);
+            int64_t const softTokens = imageSoftTokens(image);
             imageTokenLengths.emplace_back(softTokens);
             totalSoftTokens += softTokens;
             ++numImage;
@@ -367,6 +407,7 @@ void Gemma4ViTRunner::imagePreprocess(rt::LLMGenerationRequest const& request, s
     // imagePreprocess shrinks it to {totalPatches, inputDim} at the end (for engine execution),
     // so a subsequent call would see a reduced shape and fail the capacity check in the kernel.
     check::check(mVitInput.reshape({mConfig.maxPatches, mConfig.inputDim}), "Tensor reshape failed");
+    checkRequestCapacity(request);
 
     int32_t* cuSeqlensData = mCuSeqlensHost.dataPointer<int32_t>();
     cuSeqlensData[0] = 0;
