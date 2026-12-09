@@ -20,13 +20,16 @@
 #include "cuteDslInt4Gemm.h"
 #include "cuteDslInt4Gemv.h"
 #include "int4GemvDispatchPolicy.h"
+#include "int4LiveTilePolicy.h"
 
+#include <array>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <mutex>
+#include <set>
 
 using namespace nvinfer1;
 namespace trt_edgellm
@@ -41,7 +44,8 @@ constexpr char const* kINT4_GEMM_V2_PLUGIN_VERSION{"1"};
 constexpr char const* kINT4_GEMM_V2_PLUGIN_NAME{"Int4GroupwiseGemmPluginV2"};
 constexpr char const* kMAX_LOCK_WORKSPACE_BYTES_FIELD{"max_lock_workspace_bytes"};
 // Worst-case lock sizing follows the current CuTe DSL kernel set: bM=16 is
-// the smallest M tile and bN=128 is fixed across variants.
+// the smallest M tile and bN=128 is fixed across variants, so the buffer holds
+// the locks of whichever variant a launch selects.
 constexpr int32_t kWORST_CASE_LOCK_TILE_M{16};
 constexpr int32_t kLOCK_TILE_N{128};
 
@@ -85,6 +89,66 @@ bool multiRowToGemmEnabled()
     return sEnabled;
 }
 
+// EDGELLM_INT4_LIVE_TILE=0 makes an engine build offer TensorRT the timed
+// variants only, also for shapes the live-tile table covers.
+bool liveTileOffered()
+{
+    char const* const value = std::getenv("EDGELLM_INT4_LIVE_TILE");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+// EDGELLM_INT4_LIVE_TILE=force makes layers built with a timed tactic follow the
+// live-tile table too, for A/B runs against the same engine. Read once: a
+// captured CUDA graph holds the variant chosen at capture.
+bool liveTileForced()
+{
+    static bool const sForced = [] {
+        char const* const value = std::getenv("EDGELLM_INT4_LIVE_TILE");
+        return value != nullptr && std::strcmp(value, "force") == 0;
+    }();
+    return sForced;
+}
+
+// EDGELLM_INT4_GEMM_PIN="N:K=id,..." (or "*=id") runs the variant with that
+// 1-based id for the named shapes whatever the tactic, for experiments.
+std::vector<Int4TilePin> const& tilePins()
+{
+    static std::vector<Int4TilePin> const sPins = int4ParseTilePins(std::getenv("EDGELLM_INT4_GEMM_PIN"));
+    return sPins;
+}
+
+// EDGELLM_INT4_GEMM_TRACE=1 logs each distinct (shape, M, kernel) choice once.
+// variantIndex < 0 names the GEMV.
+void traceSelection(int32_t n, int32_t k, int32_t groupSize, int32_t m, int32_t tactic, int32_t variantIndex)
+{
+    static bool const sEnabled = [] {
+        char const* const value = std::getenv("EDGELLM_INT4_GEMM_TRACE");
+        return value != nullptr && std::strcmp(value, "0") != 0;
+    }();
+    if (!sEnabled)
+    {
+        return;
+    }
+    static std::mutex sMutex;
+    static std::set<std::array<int32_t, 5>> sSeen;
+    {
+        std::lock_guard<std::mutex> lock(sMutex);
+        if (!sSeen.insert({n, k, groupSize, m, variantIndex}).second)
+        {
+            return;
+        }
+    }
+    if (variantIndex < 0)
+    {
+        LOG_INFO("Int4GroupwiseGemmPluginV2 select N=%d K=%d group=%d M=%d tactic=%d kernel=gemv", n, k, groupSize, m,
+            tactic);
+        return;
+    }
+    CuteDslInt4Variant const& v = cuteDslInt4VariantAt(variantIndex);
+    LOG_INFO("Int4GroupwiseGemmPluginV2 select N=%d K=%d group=%d M=%d tactic=%d kernel=gemm_%dx%dx%d_s%d_sk%d", n, k,
+        groupSize, m, tactic, v.bM, v.bN, v.bK, v.stages, v.splitK);
+}
+
 inline int64_t computeMaxLockWorkspaceBytes(
     DynamicPluginTensorDesc const* inputs, int32_t nbInputs, int32_t N, int32_t K)
 {
@@ -120,6 +184,7 @@ Int4GroupwiseGemmPluginV2::Int4GroupwiseGemmPluginV2(std::string const& name, in
     , mGemmK(K)
     , mGroupSize(groupSize)
 {
+    resolveLiveTiles();
 }
 
 Int4GroupwiseGemmPluginV2::Int4GroupwiseGemmPluginV2(std::string const& name, PluginFieldCollection const* fc)
@@ -145,6 +210,72 @@ Int4GroupwiseGemmPluginV2::Int4GroupwiseGemmPluginV2(std::string const& name, Pl
             mMaxLockWorkspaceBytes = *static_cast<int64_t const*>(fc->fields[i].data);
         }
     }
+    resolveLiveTiles();
+}
+
+void Int4GroupwiseGemmPluginV2::resolveLiveTiles() noexcept
+{
+    mLiveTiles.clear();
+#ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+    try
+    {
+        Int4LiveTileTable const table = int4LiveTileTable(getSMVersion());
+        for (size_t i = 0; i < table.count; ++i)
+        {
+            Int4LiveTileRow const& row = table.rows[i];
+            if (row.n != mGemmN || row.k != mGemmK || row.groupSize != mGroupSize)
+            {
+                continue;
+            }
+            int32_t const index = cuteDslInt4FindVariant(row.tile.bM, row.tile.stages, row.tile.splitK);
+            if (index < 0 || !cuteDslInt4VariantValid(cuteDslInt4VariantAt(index), mGemmN, mGemmK))
+            {
+                mLiveTiles.clear();
+                return;
+            }
+            mLiveTiles.push_back({row.maxM, index});
+        }
+    }
+    catch (std::exception const& e)
+    {
+        mLiveTiles.clear();
+    }
+#endif
+}
+
+int32_t Int4GroupwiseGemmPluginV2::selectVariant([[maybe_unused]] int32_t m) const noexcept
+{
+#ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+    int32_t const numVariants = cuteDslInt4NumVariants();
+    int32_t const pinned = int4PinnedTactic(tilePins(), mGemmN, mGemmK);
+    if (pinned > 0 && pinned <= numVariants
+        && cuteDslInt4VariantValid(cuteDslInt4VariantAt(pinned - 1), mGemmN, mGemmK))
+    {
+        return pinned - 1;
+    }
+    bool const liveTactic = mTactic == kInt4LiveTileTactic;
+    if (liveTactic || liveTileForced())
+    {
+        for (LiveTile const& tile : mLiveTiles)
+        {
+            if (m <= tile.maxM)
+            {
+                return tile.variantIndex;
+            }
+        }
+    }
+    if (liveTactic)
+    {
+        Int4GemmTile const tile = int4LiveTileUnmeasured(m);
+        return cuteDslInt4FindVariant(tile.bM, tile.stages, tile.splitK);
+    }
+    // Tactic id = variant index + 1; tactic 0 (default) maps to variant 0,
+    // which is always valid for an eligible positive-N, K%64==0 problem.
+    int32_t const index = (mTactic > 0) ? (mTactic - 1) : 0;
+    return index < numVariants ? index : -1;
+#else
+    return -1;
+#endif
 }
 
 Int4GroupwiseGemmPluginV2::~Int4GroupwiseGemmPluginV2()
@@ -425,11 +556,11 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
         // Decode regime: int4RouteToGemv picks the CUDA-core GEMV or the GEMM for
         // small M. The GEMV reads the SAME fragment weight buffer (input[1]), so there
         // is no extra weight and no repack -- one buffer serves prefill and decode. A
-        // small M routed to the GEMM runs the tactic TensorRT autotuned at the
-        // profile's optimum M.
+        // small M routed to the GEMM runs the variant selectVariant() picks for it.
         if (int4RouteToGemv(M, mGemmN, mGemmK, mGroupSize, m1LargeToGemmEnabled(), multiRowToGemmEnabled())
             && cuteDslInt4GemvSupported(M) && cuteDslInt4GemvLoadModules(mGroupSize))
         {
+            traceSelection(mGemmN, mGemmK, mGroupSize, M, mTactic, -1);
             return cuteDslInt4GemvLaunch(
                 M, inputs[0], inputs[1], inputs[2], outputs[0], mGemmN, mGemmK, mGroupSize, stream);
         }
@@ -440,13 +571,14 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
         {
             return -1;
         }
-        // Tactic id = variant index + 1; tactic 0 (default) maps to variant 0,
-        // which is always valid for an eligible positive-N, K%64==0 problem.
-        int32_t const idx = (mTactic > 0) ? (mTactic - 1) : 0;
-        if (idx >= cuteDslInt4NumVariants())
+        // The variant is a function of the tactic and M alone, so a CUDA graph
+        // captured for one binding shape replays the kernel chosen for that shape.
+        int32_t const idx = selectVariant(M);
+        if (idx < 0)
         {
             return -1;
         }
+        traceSelection(mGemmN, mGemmK, mGroupSize, M, mTactic, idx);
         CuteDslInt4Variant const v = cuteDslInt4VariantAt(idx);
         if (v.splitK > 1)
         {
@@ -530,6 +662,12 @@ inline bool tacticSelectable(CuteDslInt4Variant const& v, int32_t N, int32_t K, 
 int32_t Int4GroupwiseGemmPluginV2::getNbTactics() noexcept
 {
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+    // One tactic leaves TensorRT nothing to time: the variant follows the live row
+    // count at enqueue, and repeated builds give the same engine behaviour.
+    if (!mLiveTiles.empty() && liveTileOffered())
+    {
+        return 1;
+    }
     int32_t count = 0;
     for (int32_t i = 0; i < cuteDslInt4NumVariants(); ++i)
     {
@@ -548,6 +686,14 @@ int32_t Int4GroupwiseGemmPluginV2::getValidTactics(
     [[maybe_unused]] int32_t* tactics, [[maybe_unused]] int32_t nbTactics) noexcept
 {
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+    if (!mLiveTiles.empty() && liveTileOffered())
+    {
+        if (nbTactics >= 1)
+        {
+            tactics[0] = kInt4LiveTileTactic;
+        }
+        return 0;
+    }
     // Tactic id = variant table index + 1 (positive; 0 is TRT's reserved default).
     int32_t j = 0;
     for (int32_t i = 0; i < cuteDslInt4NumVariants() && j < nbTactics; ++i)
@@ -564,7 +710,7 @@ int32_t Int4GroupwiseGemmPluginV2::getValidTactics(
 int32_t Int4GroupwiseGemmPluginV2::setTactic(int32_t tactic) noexcept
 {
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
-    if (tactic > 0)
+    if (tactic > 0 && tactic != kInt4LiveTileTactic)
     {
         int32_t const idx = tactic - 1;
         if (idx >= cuteDslInt4NumVariants())

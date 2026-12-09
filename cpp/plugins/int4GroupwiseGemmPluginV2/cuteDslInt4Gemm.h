@@ -51,6 +51,10 @@ int32_t cuteDslInt4NumVariants();
 //! Variant at table index [0, cuteDslInt4NumVariants()).
 CuteDslInt4Variant const& cuteDslInt4VariantAt(int32_t index);
 
+//! Table index of the variant with this CTA tile, pipeline depth and split-K, or
+//! -1 when the artifact does not carry it.
+int32_t cuteDslInt4FindVariant(int32_t bM, int32_t stages, int32_t splitK);
+
 //! True if this variant can serve a positive (N, K) problem where K%64==0 and
 //! splitK divides ceil(K/bK). (bN is always 128; N residue is predicated.)
 bool cuteDslInt4VariantValid(CuteDslInt4Variant const& v, int32_t N, int32_t K);
