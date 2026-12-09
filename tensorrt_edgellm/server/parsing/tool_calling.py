@@ -723,6 +723,10 @@ def _content_event(text: str) -> Dict[str, Any]:
     return {"type": "content", "text": text}
 
 
+_GEMMA4_SYNTAX_STOP = re.compile(r'[<"]')
+_GEMMA4_JSON_STRING_STOP = re.compile(r'["\\]')
+
+
 class _Gemma4EventParser:
     """Releases content as soon as it can no longer become a tool call.
 
@@ -750,6 +754,10 @@ class _Gemma4EventParser:
         self._done = False
         self._in_protocol = False
         self._error: Optional[ToolProtocolError] = None
+        # Closer search state inside a block, kept across deltas so each
+        # character is scanned once.
+        self._scan_pos = 0
+        self._scan_quote: Optional[str] = None
 
     def feed(self, text: str) -> List[Dict[str, Any]]:
         if self._error is not None:
@@ -762,7 +770,7 @@ class _Gemma4EventParser:
             return []
         while self._buf:
             if self._in_block:
-                idx = self._buf.find(self._closer, len(self._opener))
+                idx = self._find_closer()
                 if idx == -1:
                     break
                 end = idx + len(self._closer)
@@ -804,6 +812,8 @@ class _Gemma4EventParser:
                 self._buf = self._buf[idx:]
                 self._in_block = True
                 self._in_protocol = True
+                self._scan_pos = len(self._opener)
+                self._scan_quote = None
             else:
                 self._buf = self._buf[idx + len(marker):]
         return events
@@ -843,6 +853,52 @@ class _Gemma4EventParser:
         self._error = error
         self._buf = ""
         raise error
+
+    def _find_closer(self) -> int:
+        """Index of the block closer outside string tokens, or -1 until it
+        arrives. Same string rules as _gemma4_unquoted_chars."""
+        text, i, quote = self._buf, self._scan_pos, self._scan_quote
+        delimiter, closer, n = '<|"|>', self._closer, len(self._buf)
+        found = -1
+        while i < n:
+            if quote == delimiter:
+                j = text.find(delimiter, i)
+                if j == -1:
+                    # Rescan a delimiter that the next delta may complete.
+                    i = max(i, n - len(delimiter) + 1)
+                    break
+                quote, i = None, j + len(delimiter)
+                continue
+            match = (_GEMMA4_JSON_STRING_STOP
+                     if quote == '"' else _GEMMA4_SYNTAX_STOP).search(text, i)
+            if match is None:
+                i = n
+                break
+            j = match.start()
+            if quote == '"':
+                if text[j] == "\\":
+                    if j + 1 >= n:
+                        i = j
+                        break
+                    i = j + 2
+                else:
+                    quote, i = None, j + 1
+                continue
+            if text[j] == '"':
+                quote, i = '"', j + 1
+            elif text.startswith(delimiter, j):
+                quote, i = delimiter, j + len(delimiter)
+            elif text.startswith(closer, j):
+                found = i = j
+                break
+            elif n - j < len(closer) and (delimiter.startswith(text[j:])
+                                          or closer.startswith(text[j:])):
+                i = j
+                break
+            else:
+                i = j + 1
+        self._scan_pos, self._scan_quote = i, quote
+        return found
 
     def _earliest_marker(self) -> Tuple[int, Optional[str]]:
         best_idx, best = -1, None

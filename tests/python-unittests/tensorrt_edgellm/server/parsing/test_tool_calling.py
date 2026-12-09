@@ -458,6 +458,40 @@ def test_gemma4_stream_parser_block_after_prose(tmp_path):
     assert per_delta[3] == []
 
 
+def test_gemma4_stream_parser_ignores_a_closer_inside_a_string_argument(
+        tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model": "gemma4_text"}))
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "say",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string"
+                    },
+                },
+            },
+        },
+    }]
+    config = validate_tool_request([{
+        "role": "user",
+        "content": "Say it"
+    }], tools, "auto")
+    parser = _gemma_stream(config, tmp_path)
+
+    per_delta = _feed_all(parser, [
+        '<|tool_call>call:say{text:<|"|>a <tool_call|> b<|"|>}',
+        "<tool_call|>",
+    ])
+    assert per_delta[0] == []
+    assert [e["type"] for e in per_delta[1]] == ["tool_call"]
+    assert json.loads(per_delta[1][0]["tool_call"].arguments) == {
+        "text": "a <tool_call|> b"
+    }
+
+
 def test_gemma4_stream_parser_bare_call_holds_and_drops_trailing_prose(
         tmp_path):
     config = _gemma_config(tmp_path, "required")
