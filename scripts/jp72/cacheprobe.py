@@ -42,15 +42,26 @@ def ttft(msgs, mt=32):
     t0 = time.time()
     r = urllib.request.urlopen(req, timeout=300)
     first = None
+    done = False
     for raw in r:
         line = raw.decode("utf-8", "replace").strip()
-        if line.startswith("data:") and line[5:].strip() not in ("[DONE]", ""):
-            o = json.loads(line[5:].strip())
-            if "error" in o:
-                sys.exit("streaming completion failed: %r" % (o["error"], ))
-            ch = o.get("choices") or [{}]
-            if first is None and (ch[0].get("delta") or {}).get("content"):
-                first = time.time() - t0
+        if not line.startswith("data:") or not line[5:].strip():
+            continue
+        if line[5:].strip() == "[DONE]":
+            done = True
+            break
+        o = json.loads(line[5:].strip())
+        if "error" in o:
+            sys.exit("streaming completion failed: %r" % (o["error"], ))
+        ch = o.get("choices") or [{}]
+        if ch[0].get("finish_reason") == "error":
+            sys.exit("streaming completion finished with finish_reason=error")
+        if first is None and (ch[0].get("delta") or {}).get("content"):
+            first = time.time() - t0
+    if not done:
+        sys.exit("streaming completion ended without [DONE]")
+    if first is None:
+        sys.exit("streaming completion returned no content")
     return first
 
 
