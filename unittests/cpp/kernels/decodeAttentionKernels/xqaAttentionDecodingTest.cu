@@ -47,10 +47,6 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
     float const resolvedAttentionScale = attentionScale.value_or(1.0F / std::sqrt(static_cast<float>(headSize)));
     int32_t smVersion = getSMVersion();
     applyThorSMRenumberWAR(smVersion);
-    if (useFp8Cache && smVersion < 89)
-    {
-        GTEST_SKIP() << "Skipping FP8 KV cache tests: requires SM >= 89, but got SM " << smVersion;
-    }
     auto dispatch = [&](DecoderXQARunner& runner, XQALaunchParams& params) {
         if (!useMultiBlock)
         {
