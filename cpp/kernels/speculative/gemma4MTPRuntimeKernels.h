@@ -39,5 +39,14 @@ void launchGemma4MTPGatherSeedHidden(void const* sourceHiddenStates, void* seedH
 void launchGemma4MTPStoreDraftToken(int32_t const* selectedTokenIds, int32_t* draftTokenIds, int32_t batchSize,
     int32_t draftSteps, int32_t step, cudaStream_t stream);
 
+//! Number of partial sums launchGemma4MTPTopTokenExpSums() writes per row.
+constexpr int32_t kGemma4MTPExpSumBlocks{64};
+
+//! Partial sums of exp(logit - logit[topTokenId]) over each logits row, kGemma4MTPExpSumBlocks per row. The softmax
+//! probability of the top token is the reciprocal of a row's summed partials; summing them in index order makes it
+//! reproducible across runs.
+void launchGemma4MTPTopTokenExpSums(float const* logits, int32_t const* topTokenIds, float* partialSums,
+    int32_t batchSize, int32_t vocabSize, cudaStream_t stream);
+
 } // namespace kernel
 } // namespace trt_edgellm

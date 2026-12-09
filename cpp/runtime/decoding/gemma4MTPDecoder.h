@@ -83,6 +83,11 @@ private:
     bool runDraftProposal(DecodingInferenceContext& context);
     bool prepareSeed(DecodingInferenceContext& context);
     bool runAssistantDraftChain(DecodingInferenceContext& context);
+    //! Folds the top-1 probability of the draft step just run into each row's path confidence and reports whether
+    //! every row's has fallen below the stop threshold. With a host-mapped token table the step's sampled ids come
+    //! back through hostStepIds on the same stream sync.
+    bool draftConfidenceExhausted(
+        int32_t activeBatchSize, int32_t step, int32_t const*& hostStepIds, cudaStream_t stream);
     bool buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream_t stream);
     bool runBaseVerification(DecodingInferenceContext& context);
     //! Grafts the forced chains of the slots that may jump into the drafted verify input, and captures the round's
@@ -127,7 +132,17 @@ private:
     Tensor mTreeNodeScores;     //!< [B, verifyTokenCount] prefix log-prob scores.
     Tensor mValidCounts;        //!< [B] valid tree node counts.
     Tensor mTreeBuildWorkspace; //!< DDTree build workspace.
-    JumpGraftSession mJump;     //!< The grafter of a deployment that can jump, and whether this round grafted.
+
+    float mDraftStopConfidence{0.0F}; //!< Path confidence below which drafting stops; 0 disables.
+    //! Fewest draft steps whose candidates fill the verify tree, so an early stop never leaves padding nodes.
+    int32_t mMinDraftSteps{0};
+    int32_t mRoundDraftSteps{0};        //!< Draft steps this round ran.
+    Tensor mTopTokenExpSums;            //!< [B, kGemma4MTPExpSumBlocks] FLOAT partial sums of one draft step.
+    Tensor mHostTopTokenExpSums;        //!< Host staging of mTopTokenExpSums.
+    Tensor mDraftDepthMask;             //!< [B, P] FLOAT, 1 for the depths this round drafted and 0 past them.
+    Tensor mHostDraftDepthMask;         //!< Host staging of mDraftDepthMask.
+    std::vector<float> mPathConfidence; //!< [B] product of the round's top-1 draft probabilities so far.
+    JumpGraftSession mJump;             //!< The grafter of a deployment that can jump, and whether this round grafted.
 };
 
 } // namespace rt

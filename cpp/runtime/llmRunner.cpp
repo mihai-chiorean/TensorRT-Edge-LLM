@@ -211,8 +211,9 @@ DeploymentOptions deploymentFrom(
     {
         auto const& spec = objectAt(config, "spec_decode", stageId);
         checkKeys(spec,
-            {"draft_top_k", "draft_step", "proposal_tokens", "verify_tokens", "dspark_w2_backend", "dspark_scheduler",
-                "dspark_confidence_threshold", "dspark_min_proposal_len", "dspark_max_proposal_len"},
+            {"draft_top_k", "draft_step", "proposal_tokens", "verify_tokens", "draft_stop_confidence",
+                "dspark_w2_backend", "dspark_scheduler", "dspark_confidence_threshold", "dspark_min_proposal_len",
+                "dspark_max_proposal_len"},
             where + " spec_decode");
         // Absent keys stay unset, and the runtime resolves them from the engines as it does for llm_inference.
         SpecDecodeDraftingConfig drafting;
@@ -226,6 +227,7 @@ DeploymentOptions deploymentFrom(
         optional("draft_step", drafting.draftingStep);
         optional("proposal_tokens", drafting.proposalTokens);
         optional("verify_tokens", drafting.verifyTokens);
+        drafting.draftStopConfidence = spec.value("draft_stop_confidence", 0.0F);
         drafting.dsparkW2Backend = parseDSparkW2Backend(spec.value("dspark_w2_backend", std::string{"auto"}));
         drafting.dsparkSchedulerMode = parseDSparkScheduler(spec.value("dspark_scheduler", std::string{"off"}));
         drafting.dsparkConfidenceThreshold = spec.value("dspark_confidence_threshold", 0.0F);

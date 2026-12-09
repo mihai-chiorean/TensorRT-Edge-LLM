@@ -198,6 +198,31 @@ Gemma4MTPDecoder::Gemma4MTPDecoder(DecodingRuntimeContext& runtime, std::unique_
         CUDA_CHECK(cudaMemsetAsync(mSeedTokenIds.rawPointer(), 0, mSeedTokenIds.getMemoryCapacity(), stream));
     }
 
+    mRoundDraftSteps = maxDraftStep;
+    mDraftStopConfidence = specConfig.draftStopConfidence;
+    if (mDraftStopConfidence > 0.0F)
+    {
+        ELLM_CHECK(mUseTree, "Gemma4 MTP draftStopConfidence requires tree drafting.");
+        int64_t candidates = 0;
+        int64_t fanout = 1;
+        mMinDraftSteps = 0;
+        while (mMinDraftSteps < maxDraftStep && candidates < specConfig.verifyTokenCount - 1)
+        {
+            fanout *= specConfig.draftTopK;
+            candidates += fanout;
+            ++mMinDraftSteps;
+        }
+        mTopTokenExpSums = Tensor({maxRuntimeBatchSize, kernel::kGemma4MTPExpSumBlocks}, DeviceType::kGPU,
+            trt_edgellm::DataType::kFLOAT, "Gemma4MTP::topTokenExpSums");
+        mHostTopTokenExpSums = Tensor({maxRuntimeBatchSize, kernel::kGemma4MTPExpSumBlocks}, DeviceType::kCPU,
+            trt_edgellm::DataType::kFLOAT, "Gemma4MTP::hostTopTokenExpSums");
+        mDraftDepthMask = Tensor({maxRuntimeBatchSize, maxDraftStep}, DeviceType::kGPU, trt_edgellm::DataType::kFLOAT,
+            "Gemma4MTP::draftDepthMask");
+        mHostDraftDepthMask = Tensor({maxRuntimeBatchSize, maxDraftStep}, DeviceType::kCPU,
+            trt_edgellm::DataType::kFLOAT, "Gemma4MTP::hostDraftDepthMask");
+        mPathConfidence.resize(static_cast<size_t>(maxRuntimeBatchSize));
+    }
+
     // A tree takes forced chains under any node; a chain takes one, which replaces the draft after its node.
     mJump.initialize(mRuntime.tokenizer, mRuntime.guidedDecoder, maxRuntimeBatchSize,
         mUseTree ? JumpGraftGeometry::kTree : JumpGraftGeometry::kChain, specConfig, specConfig.verifyTokenCount);
@@ -273,6 +298,7 @@ bool Gemma4MTPDecoder::captureCudaGraphs(cudaStream_t stream)
     auto const& specConfig = *mRuntime.deployment.specConfig;
     int32_t const baseHiddenSize = specConfig.baseOutputHiddenDim;
     int32_t const draftVocabSize = mRuntime.deployment.draft->outputVocabSize;
+    mRoundDraftSteps = specConfig.draftSteps;
     // A deployment that can jump also verifies grafting rounds at jumpVerifyTokenCount rows.
     std::vector<int32_t> verifyWidths{specConfig.verifyTokenCount};
     mJump.addGraphTiers(verifyWidths, nullptr);
@@ -612,6 +638,8 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
     prepareRaggedRope(mRuntime.base.pipelineIO, mRuntime.base.sharedResources, *mRuntime.deployment.draft,
         activeBatchSize, activeBatchSize, context.stream);
 
+    mRoundDraftSteps = draftSteps;
+    std::fill(mPathConfidence.begin(), mPathConfidence.end(), 1.0F);
     for (int32_t step = 0; step < draftSteps; ++step)
     {
         check::check(
@@ -656,9 +684,16 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
 
         if (step + 1 < draftSteps)
         {
+            int32_t const* hostStepIds = nullptr;
+            if (mDraftStopConfidence > 0.0F
+                && draftConfidenceExhausted(activeBatchSize, step, hostStepIds, context.stream))
+            {
+                mRoundDraftSteps = step + 1;
+                break;
+            }
             // A host-mapped token table copies the sampled ids to the host here, one stream sync per step.
             decoder_utils::embedTokenIds(
-                mRuntime, mRuntime.sampling.indices, nullptr, mHostDraftStepTokenIds, context.stream);
+                mRuntime, mRuntime.sampling.indices, hostStepIds, mHostDraftStepTokenIds, context.stream);
             CUDA_CHECK(cudaMemcpyAsync(mRuntime.base.pipelineIO.draftHiddenStatesIn.rawPointer(),
                 mRuntime.base.pipelineIO.draftHiddenStatesOut.rawPointer(),
                 activeBatchSize * baseHiddenSize
@@ -668,6 +703,37 @@ bool Gemma4MTPDecoder::runAssistantDraftChain(DecodingInferenceContext& context)
     }
 
     return true;
+}
+
+bool Gemma4MTPDecoder::draftConfidenceExhausted(
+    int32_t activeBatchSize, int32_t step, int32_t const*& hostStepIds, cudaStream_t stream)
+{
+    size_t const sumCount = static_cast<size_t>(activeBatchSize) * kernel::kGemma4MTPExpSumBlocks;
+    kernel::launchGemma4MTPTopTokenExpSums(mRuntime.base.pipelineIO.outputLogits.dataPointer<float>(),
+        mRuntime.sampling.indices.dataPointer<int32_t>(), mTopTokenExpSums.dataPointer<float>(), activeBatchSize,
+        mRuntime.deployment.draft->outputVocabSize, stream);
+    CUDA_CHECK(cudaMemcpyAsync(mHostTopTokenExpSums.rawPointer(), mTopTokenExpSums.rawPointer(),
+        sumCount * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!mHostDraftStepTokenIds.isEmpty())
+    {
+        CUDA_CHECK(cudaMemcpyAsync(mHostDraftStepTokenIds.rawPointer(), mRuntime.sampling.indices.rawPointer(),
+            static_cast<size_t>(activeBatchSize) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        hostStepIds = mHostDraftStepTokenIds.dataPointer<int32_t>();
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    float const* const sums = mHostTopTokenExpSums.dataPointer<float>();
+    bool exhausted = true;
+    for (int32_t batchIdx = 0; batchIdx < activeBatchSize; ++batchIdx)
+    {
+        float const* const rowSums = sums + static_cast<size_t>(batchIdx) * kernel::kGemma4MTPExpSumBlocks;
+        // Summed in index order, so the same logits give the same decision on every run.
+        float const total = std::accumulate(rowSums, rowSums + kernel::kGemma4MTPExpSumBlocks, 0.0F);
+        mPathConfidence[static_cast<size_t>(batchIdx)] /= total;
+        // A non-finite sum fails this comparison and keeps drafting.
+        exhausted = exhausted && mPathConfidence[static_cast<size_t>(batchIdx)] < mDraftStopConfidence;
+    }
+    return exhausted && step + 1 >= mMinDraftSteps;
 }
 
 bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream_t stream)
@@ -699,8 +765,30 @@ bool Gemma4MTPDecoder::buildTreeVerifyInputs(int32_t activeBatchSize, cudaStream
     check::check(mRuntime.base.pipelineIO.selectTokenIndices.reshape({activeBatchSize, verifyTokenCount}),
         "Tensor reshape failed");
 
+    // After an early stop the logits rows past the drafted depth are stale; the depth mask keeps the tree off them.
+    Tensor const* depthMask = nullptr;
+    if (mRoundDraftSteps < config.draftSteps)
+    {
+        check::check(mDraftDepthMask.reshape({activeBatchSize, config.draftSteps})
+                && mHostDraftDepthMask.reshape({activeBatchSize, config.draftSteps}),
+            "Tensor reshape failed");
+        float* const hostMask = mHostDraftDepthMask.dataPointer<float>();
+        for (int32_t batchIdx = 0; batchIdx < activeBatchSize; ++batchIdx)
+        {
+            for (int32_t depth = 0; depth < config.draftSteps; ++depth)
+            {
+                hostMask[batchIdx * config.draftSteps + depth] = depth < mRoundDraftSteps ? 1.0F : 0.0F;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(mDraftDepthMask.rawPointer(), hostMask,
+            static_cast<size_t>(activeBatchSize) * config.draftSteps * sizeof(float), cudaMemcpyHostToDevice, stream));
+        depthMask = &mDraftDepthMask;
+    }
+    static constexpr float kDepthMaskFloor{0.5F};
+
     Tensor const& baseKVCacheLengths = mRuntime.base.cacheManager.getKVCacheLengths();
-    kernel::DDTreeBuildParams const buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr},
+    kernel::DDTreeBuildParams const buildParams{{mStackedDraftLogits, mSeedTokenIds, baseKVCacheLengths, nullptr,
+                                                    depthMask, depthMask != nullptr ? kDepthMaskFloor : 0.0F},
         {mTreeTokenIds, mRuntime.base.pipelineIO.specTreeDepths, mRuntime.base.pipelineIO.specTreeParentIds,
             mTreeNodeScores, mValidCounts, mRuntime.preprocess.idsInput, mRuntime.base.pipelineIO.specDecodePositionIds,
             mRuntime.base.pipelineIO.packedAttentionMask, mRuntime.base.pipelineIO.contextLengths,

@@ -57,13 +57,12 @@ namespace rt
  *   temperature           defaults to 1.0
  *   top_p                 defaults to 0.8
  *   top_k                 defaults to 50
- *   spec_decode           {draft_top_k, draft_step, proposal_tokens, verify_tokens, dspark_w2_backend,
- *                         dspark_scheduler, dspark_confidence_threshold, dspark_min_proposal_len,
- *                         dspark_max_proposal_len}; present only for a speculative build, which emits no
- *                         hidden port, as in llm_inference. An absent count is resolved from the engines.
- *   lora_adapters         {name: path} LoRA weights a request may select
- *   context_cache         {enable_reuse, max_records, max_snapshots, encoder_cache_budget_bytes}
- *   visual_pruning        {algorithm, reduction_ratio, min_visual_tokens, pivot_image_tokens,
+ *   spec_decode           {draft_top_k, draft_step, proposal_tokens, verify_tokens, draft_stop_confidence,
+ *                         dspark_w2_backend, dspark_scheduler, dspark_confidence_threshold,
+ *                         dspark_min_proposal_len, dspark_max_proposal_len}; present only for a speculative build,
+ * which emits no hidden port, as in llm_inference. An absent count is resolved from the engines. lora_adapters {name:
+ * path} LoRA weights a request may select context_cache         {enable_reuse, max_records, max_snapshots,
+ * encoder_cache_budget_bytes} visual_pruning        {algorithm, reduction_ratio, min_visual_tokens, pivot_image_tokens,
  *                         pivot_text_tokens}; present to enable
  *   ple                   {file, residency, cache_slots}
  *   runtime_cache         TRT-RTX runtime cache file

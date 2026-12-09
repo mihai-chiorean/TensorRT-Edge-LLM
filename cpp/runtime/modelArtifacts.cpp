@@ -154,11 +154,11 @@ void ModelArtifacts::validateDeploymentOptions(DeploymentOptions const& options)
     auto const requested = resolveSpecDecodeDraftingConfig(deployment.base, *deployment.draft, *options.draftingConfig);
     auto const resolved = *deployment.draftingConfig();
     ELLM_CHECK(std::tie(requested.draftTopK, requested.draftingStep, requested.proposalTokens, requested.verifyTokens,
-                   requested.dsparkSchedulerMode, requested.dsparkConfidenceThreshold, requested.dsparkMinProposalLen,
-                   requested.dsparkMaxProposalLen, requested.dsparkW2Backend)
+                   requested.draftStopConfidence, requested.dsparkSchedulerMode, requested.dsparkConfidenceThreshold,
+                   requested.dsparkMinProposalLen, requested.dsparkMaxProposalLen, requested.dsparkW2Backend)
             == std::tie(resolved.draftTopK, resolved.draftingStep, resolved.proposalTokens, resolved.verifyTokens,
-                resolved.dsparkSchedulerMode, resolved.dsparkConfidenceThreshold, resolved.dsparkMinProposalLen,
-                resolved.dsparkMaxProposalLen, resolved.dsparkW2Backend),
+                resolved.draftStopConfidence, resolved.dsparkSchedulerMode, resolved.dsparkConfidenceThreshold,
+                resolved.dsparkMinProposalLen, resolved.dsparkMaxProposalLen, resolved.dsparkW2Backend),
         "Injected draftingConfig conflicts with the resolved ModelArtifacts deployment.");
 }
 
