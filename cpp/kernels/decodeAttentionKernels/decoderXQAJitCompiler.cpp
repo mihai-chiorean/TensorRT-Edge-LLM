@@ -112,6 +112,13 @@ std::vector<std::string> buildNvrtcOptions(XQAJitKey const& key)
     {
         options.emplace_back("-DXQA_2CTA_HEAD_DIM512=1");
     }
+    // mha.cu passes the CTA row max back to the gemm0 warps as a softmax hint. On SM80/SM87 at head_dim 512 the
+    // barrier-protected hint does not fit shared memory, and the unprotected one makes the output bits depend on
+    // warp timing, so greedy decoding does not repeat. Without a hint the kernel is bit-repeatable.
+    if (key.headSize == kHEAD_DIM_512 && (key.sm == 80 || key.sm == 87))
+    {
+        options.emplace_back("-DCTA_ROW_MAX_BACKWARD_METHOD=0");
+    }
 
     return options;
 }
