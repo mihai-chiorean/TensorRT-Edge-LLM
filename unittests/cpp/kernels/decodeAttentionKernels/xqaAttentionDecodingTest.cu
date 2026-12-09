@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <optional>
 
 using namespace trt_edgellm;
@@ -279,6 +280,23 @@ void TestXQAAttentionDecodingAccuracy(int32_t batchSize, int32_t numQHeads, int3
     // Check accuracy.
     thrust::host_vector<half> outHost(outDevice.size());
     thrust::copy(outDevice.begin(), outDevice.end(), outHost.begin());
+
+    if (!useMultiBlock)
+    {
+        // Given unchanged inputs, when the kernel is launched again, then the output bits do not change.
+        constexpr int32_t kREPEATS{16};
+        int32_t differingLaunches{0};
+        thrust::host_vector<half> outRepeat(outDevice.size());
+        for (int32_t repeat = 0; repeat < kREPEATS; ++repeat)
+        {
+            runner.dispatchXQAKernel(params, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            thrust::copy(outDevice.begin(), outDevice.end(), outRepeat.begin());
+            differingLaunches
+                += std::memcmp(outRepeat.data(), outHost.data(), outHost.size() * sizeof(half)) != 0 ? 1 : 0;
+        }
+        EXPECT_EQ(differingLaunches, 0) << "head_size " << headSize << ", first context length " << kvCacheLengths[0];
+    }
 
     bool NanValueDetected = false;
     int32_t numErrorWithin1E_3 = 0;
@@ -537,6 +555,12 @@ TEST(XQAAttentionDecodingTest, accuracyKVRatio16HeadDim512)
     TestXQAAttentionDecodingAccuracy(2, 16, 1, 512, 128);
     TestXQAAttentionDecodingAccuracy(1, 16, 1, 512, 512, false, 0, std::nullopt, 274);
     TestXQAAttentionDecodingAccuracy(1, 16, 1, 512, 4096, false, 0, std::nullopt, 3200);
+}
+
+TEST(XQAAttentionDecodingTest, repeatableLongContextHeadDim512)
+{
+    // Gemma 4 global attention shape (8 query heads over 2 KV heads) at a long context.
+    TestXQAAttentionDecodingAccuracy(1, 8, 2, 512, 8192, false, 0, std::nullopt, 6350);
 }
 
 TEST(XQAAttentionDecodingTest, accuracyKVRatio6)
