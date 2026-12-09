@@ -144,3 +144,85 @@ def test_clustered_head_accepts_leading_batch_dimensions():
                                expected,
                                rtol=0.0,
                                atol=_ATOL)
+
+
+def _export_assistant(tmp_path, externalize_weights):
+    import onnx
+
+    from tensorrt_edgellm.models.gemma4.modeling_gemma4_assistant import \
+        Gemma4AssistantForCausalLM
+    from tensorrt_edgellm.onnx.export import _export_model
+
+    # Sizes chosen so no other initializer has the clustered head's shape or
+    # a [vocab, hidden] shape.
+    config = _config(hidden_size=16,
+                     backbone_hidden_size=24,
+                     intermediate_size=40,
+                     vocab_size=96,
+                     num_centroids=12,
+                     centroid_intermediate_top_k=3,
+                     attention_layer_types=["full_attention"],
+                     layer_types=["attention"],
+                     sliding_window_size=16,
+                     sliding_rope_config={
+                         "rope_theta": 10_000.0,
+                         "partial_rotary_factor": 1.0
+                     },
+                     full_rope_config={
+                         "rope_theta": 10_000.0,
+                         "partial_rotary_factor": 1.0
+                     })
+    model = Gemma4AssistantForCausalLM(config)
+    generator = torch.Generator().manual_seed(4)
+    model.masked_embedding.token_ordering.copy_(
+        torch.randperm(config.vocab_size, generator=generator))
+    with torch.no_grad():
+        model.model.embed_tokens.weight.copy_(
+            torch.randn(config.vocab_size,
+                        config.hidden_size,
+                        generator=generator))
+    output = tmp_path / "model.onnx"
+    manifest = _export_model(model,
+                             str(output),
+                             optimize=False,
+                             externalize_weights=externalize_weights)
+    graph = onnx.load(str(output), load_external_data=False).graph
+    return model, manifest, graph
+
+
+def test_externalized_lm_head_is_the_clustered_table(tmp_path):
+    from safetensors.torch import load_file
+
+    model, manifest, graph = _export_assistant(tmp_path, ["lm_head"])
+    head = model.masked_embedding
+    name = "_model.masked_embedding.cluster_head_weight"
+
+    assert manifest == [{
+        "file": "external_lm_head_weight.safetensors",
+        "kind": "lm_head_weight",
+        "tensors": [name],
+    }]
+    sidecar = load_file(str(tmp_path / "external_lm_head_weight.safetensors"))
+    assert list(sidecar) == [name]
+    assert sidecar[name].dtype == torch.float16
+    assert torch.equal(sidecar[name], head.cluster_head_weight)
+    assert torch.equal(
+        sidecar[name].reshape(-1, head.hidden_size),
+        model.model.embed_tokens.weight.detach()[head.token_ordering].to(
+            torch.float16))
+
+    assert name not in {init.name for init in graph.initializer}
+    inputs = {tensor.name: tensor for tensor in graph.input}
+    assert [dim.dim_value
+            for dim in inputs[name].type.tensor_type.shape.dim] == [12, 8, 16]
+    gathers = [node for node in graph.node if name in node.input]
+    assert [node.op_type for node in gathers] == ["Gather"]
+
+
+def test_lm_head_stays_an_initializer_without_externalization(tmp_path):
+    _, manifest, graph = _export_assistant(tmp_path, None)
+    name = "_model.masked_embedding.cluster_head_weight"
+
+    assert not manifest
+    assert name in {init.name for init in graph.initializer}
+    assert name not in {tensor.name for tensor in graph.input}
