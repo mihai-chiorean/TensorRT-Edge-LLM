@@ -434,15 +434,16 @@ build against it.
 
 | Item | Value |
 |---|---|
-| Tarball sha256 | `0ba7b668c5db36d3793cad138b7a132dc43954d689e8203ee286546927697d46` (carries a build date, so a regenerated tarball hashes differently) |
-| `sm_87/libcutedsl_aarch64.a` | 7,057,274 B, sha256 `32b157da2e775463f7d7471634a6edf71ba0069619e0867f312d24355881c4ef` (reproducible) |
-| Members | 165: the 141 members of upstream 0.12.1's archive, byte-identical, plus 24 `int4_fp16_gemm*_g32` objects |
+| Tarball sha256 | `1d2e4ac4cf16a23a16cb99000ce134c9fd3fe8b8afe5406c88e8d2c4590bcd65` (carries a build date, so a regenerated tarball hashes differently) |
+| `sm_87/libcutedsl_aarch64.a` | 7,020,970 B, sha256 `a775d8e12bddf2e08c01739f864f44e94568ab20236c03f967012f31575d7dda` (reproducible) |
+| Members | 165: the 141 members of upstream 0.12.1's archive, of which 117 are byte-identical and the 24 INT4 GEMM and GEMV objects are regenerated without the run-time division, plus 24 `int4_fp16_gemm*_g32` objects |
 | Generated from | this line's `kernelSrcs/` (`build_cutedsl.py --kernels ALL --gpu_arch sm_87 --arch aarch64 --cuda-version 13`), CuTe DSL 4.8.0, host CUDA 13.0.88 |
 
 The `_g32` objects bake the group size (see
 `kernelSrcs/int4_fp16_gemm_cutedsl/README.md`). The INT4 live-tile table
 `cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm87.inc` was measured
-on these objects; regenerate it when the artifact changes.
+on the previous `_g32` objects and re-checked on these (same variants at
+M 1 to 24); regenerate it when the artifact changes.
 
 How a build picks it up: when `cpp/kernels/cuteDSLArtifact/aarch64/sm_87/metadata.json`
 does not exist, CMake (`cmake/CuteDsl.cmake`) extracts the tarball there once.
