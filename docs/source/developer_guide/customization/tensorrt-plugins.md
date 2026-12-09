@@ -236,22 +236,35 @@ depends on the row count `M` of the launch. The plugin selects it in one of two 
   variant from the table by the live `M`. Repeated builds then run the same kernels, and speculative verification
   (for example 12 rows with one decode slot and 24 with two) runs the tile measured for those rows.
 
-The table is `cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm<NN>.inc`. It is written by
-`scripts/int4_live_tile_table.py` from the kernel bench in
-`unittests/kernelSrcs/int4_fp16_gemm_cutedsl/int4Fp16GemmGemvCrossoverBench.cu`, which times every variant per
-shape and `M` by CUDA graph replay with rotating weight copies:
+The table is `cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm<NN>.inc`, one file per compute capability.
+Only SM87 has one. It lists the Gemma 4 E4B decoder shapes at group size 32 for `M` from 1 to 8192 (LM head up to
+64), measured on a Jetson AGX Orin. Other devices, and shapes the table does not list, keep the timed tactics.
+
+A table describes one kernel archive: the timings are those of the generated kernel objects, and a different
+generation of the same variants (another CuTe DSL version or kernel source) moves the crossover points. The file
+header names the device and the kernels it was measured on. Regenerate it whenever the `int4_fp16_gemm` objects in
+`cpp/kernels/cuteDSLArtifact/<arch>/sm_<NN>/` change:
+
+1. Build with `-DBUILD_UNIT_TESTS=ON` against the kernel archive that will ship.
+2. Run the kernel bench (`unittests/kernelSrcs/int4_fp16_gemm_cutedsl/int4Fp16GemmGemvCrossoverBench.cu`) at least
+   twice on the target device, with the GPU otherwise idle and nothing compiling. It times every variant per shape
+   and `M` by CUDA graph replay with rotating weight copies; one run takes about 20 minutes on an AGX Orin.
+3. Write the table. A variant is ranked by its slowest run, because some variants land on a slower mode in one
+   process and a faster one in the next.
+4. Rebuild and run the table-driven tests.
 
 ```bash
-EDGELLM_INT4_CROSSOVER_BENCH=1 EDGELLM_INT4_BENCH_MAX_M=8192 \
-  ./build/bin/unitTests/unitTestCuteDslKernels --gtest_filter='Int4Fp16GemmGemvCrossoverBench.*' > run1.csv
+for run in 1 2; do
+  EDGELLM_INT4_CROSSOVER_BENCH=1 EDGELLM_INT4_BENCH_MODEL=e4b EDGELLM_INT4_BENCH_GROUP=32 \
+  EDGELLM_INT4_BENCH_MAX_M=8192 ./build/bin/unitTests/unitTestCuteDslKernels \
+    --gtest_filter='Int4Fp16GemmGemvCrossoverBench.*' > run$run.csv
+done
 python3 scripts/int4_live_tile_table.py run1.csv run2.csv --sm 87 \
+  --note "<device, date, kernel archive>" \
   --out cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm87.inc
+./build/bin/unitTests/unitTestPlugins --gtest_filter='Int4LiveTile*'
+./build/bin/unitTests/unitTestCuteDslKernels --gtest_filter='*Int4Fp16GemmAllVariants*'
 ```
-
-Only SM87 has a table. It lists the Gemma 4 E4B decoder shapes at group size 32 for `M` from 1 to 8192 (LM head up
-to 64), measured on a Jetson AGX Orin with two bench runs; a variant is ranked by its slower run. Other devices, and
-shapes the table does not list, keep the timed tactics. The measurements belong to the generated kernels, so
-regenerate the table when the kernel artifact changes.
 
 The GEMV-or-GEMM routing for small `M` is unchanged and runs first; the table only names the GEMM variant.
 The choice is a function of the tactic and `M`, and `M` is part of the binding shapes that key the runtime's CUDA

@@ -6,6 +6,7 @@
 // output; regenerate instead of editing.
 // Measured 2026-12-09 on a Jetson AGX Orin 64 GB (JetPack 7.2, MAXN), two runs: Gemma 4 E4B decoder
 // shapes, group size 32, M 1..8192 (LM head 1..64).
+// Kernels: the _g32 objects of the fork's 0.12.0 SM87 archive (group size baked, CuTe DSL 4.7.0).
 // {N, K, group size, max M, {tile M, stages, split-K}}
 {256, 2560, 32, 32, {16, 4, 4}},
 {256, 2560, 32, 128, {16, 4, 2}},
