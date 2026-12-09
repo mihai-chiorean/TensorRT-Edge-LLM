@@ -2353,6 +2353,59 @@ TEST_F(DeploymentConfigTest, Gemma4MTPTreeValidatesOk)
     EXPECT_EQ(bundle.specConfig->verifyTokenCount, 4);
 }
 
+// Given Gemma4 MTP tree drafting with a draft stop confidence
+// When the deployment is created
+// Then the confidence reaches the speculative config and survives the round trip to a drafting config
+TEST_F(DeploymentConfigTest, Gemma4MTPTreeCarriesDraftStopConfidence)
+{
+    auto const basePath = writeJsonToTempFile(makeGemma4MTPBaseConfig(), "base");
+    auto const draftPath = writeJsonToTempFile(makeGemma4MTPDraftConfig(), "draft");
+
+    SpecDecodeDraftingConfig drafting{};
+    drafting.draftTopK = 2;
+    drafting.draftingStep = 3;
+    drafting.verifyTokens = 4;
+    drafting.draftStopConfidence = 0.4F;
+
+    DeploymentConfig const bundle = createDeploymentConfig(
+        basePath, std::optional<std::filesystem::path>{draftPath}, std::optional<SpecDecodeDraftingConfig>{drafting});
+
+    ASSERT_TRUE(bundle.specConfig.has_value());
+    EXPECT_FLOAT_EQ(bundle.specConfig->draftStopConfidence, 0.4F);
+    ASSERT_TRUE(bundle.draftingConfig().has_value());
+    EXPECT_FLOAT_EQ(bundle.draftingConfig()->draftStopConfidence, 0.4F);
+}
+
+// Given a draft stop confidence on a linear chain, or one outside [0, 1)
+// When the deployment is created
+// Then it is refused: only a tree keeps its verify width full after a shortened draft
+TEST_F(DeploymentConfigTest, Gemma4MTPRejectsUnsupportedDraftStopConfidence)
+{
+    auto const basePath = writeJsonToTempFile(makeGemma4MTPBaseConfig(), "base");
+    auto const draftPath = writeJsonToTempFile(makeGemma4MTPDraftConfig(), "draft");
+
+    SpecDecodeDraftingConfig chain{};
+    chain.draftTopK = 1;
+    chain.draftingStep = 3;
+    chain.verifyTokens = 4;
+    chain.draftStopConfidence = 0.4F;
+    EXPECT_THROW(createDeploymentConfig(basePath, std::optional<std::filesystem::path>{draftPath},
+                     std::optional<SpecDecodeDraftingConfig>{chain}),
+        std::runtime_error);
+
+    SpecDecodeDraftingConfig tree{};
+    tree.draftTopK = 2;
+    tree.draftingStep = 3;
+    tree.verifyTokens = 4;
+    for (float const confidence : {-0.1F, 1.0F})
+    {
+        tree.draftStopConfidence = confidence;
+        EXPECT_THROW(createDeploymentConfig(basePath, std::optional<std::filesystem::path>{draftPath},
+                         std::optional<SpecDecodeDraftingConfig>{tree}),
+            std::runtime_error);
+    }
+}
+
 TEST_F(DeploymentConfigTest, Gemma4MTPLinearChainRejectsMismatchedVerifySize)
 {
     auto const basePath = writeJsonToTempFile(makeGemma4MTPBaseConfig(), "base");
