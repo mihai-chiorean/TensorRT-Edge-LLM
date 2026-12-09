@@ -106,6 +106,50 @@ TEST(DecoderUtilsTests, FinishedSlotsIgnoreAcceptedTokens)
     CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+// Given a seated batch-one prefill of 3 tokens whose hidden states are either one row per token or, from an engine
+// that compacts prefill hidden states, one row per sequence,
+// When the row is seated,
+// Then the carried hidden row is the last prompt position's row: row 2 per token, row 0 when compacted.
+TEST(DecoderUtilsTests, SeatAcceptedSpanCopiesTheLastPromptPositionRow)
+{
+    cudaStream_t stream{};
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    rt::DecodingInferenceContext context;
+    context.initialize(1, 8, std::nullopt, rt::OptionalInputTensors{}, "", stream);
+    context.tokenIds = {{7}};
+    context.effectivePrefillLengths = {3};
+
+    int32_t constexpr kHidden = 2;
+    int32_t constexpr kStride = 2;
+    int32_t constexpr kExecutionRow = 1;
+    for (bool const compacted : {false, true})
+    {
+        rt::Tensor acceptedTokenIds({2, 4}, rt::DeviceType::kGPU, DataType::kINT32);
+        rt::Tensor acceptLength({2}, rt::DeviceType::kGPU, DataType::kINT32);
+        rt::Tensor hostSeatStaging({2, 2}, rt::DeviceType::kCPU, DataType::kINT32);
+        rt::Tensor acceptedHidden({2 * kStride, kHidden}, rt::DeviceType::kGPU, DataType::kFLOAT);
+        rt::Tensor prefillHidden({compacted ? 1 : 3, kHidden}, rt::DeviceType::kGPU, DataType::kFLOAT);
+        copyHostToDevice<float>(acceptedHidden, std::vector<float>(2 * kStride * kHidden, -1.0F));
+        copyHostToDevice<float>(prefillHidden,
+            compacted ? std::vector<float>{30.0F, 31.0F}
+                      : std::vector<float>{10.0F, 11.0F, 20.0F, 21.0F, 30.0F, 31.0F});
+
+        rt::decoder_utils::seatAcceptedSpan(context, kExecutionRow, acceptedTokenIds, acceptLength, hostSeatStaging,
+            acceptedHidden, kStride, prefillHidden, stream, compacted);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> const carried = copyDeviceToHost<float>(acceptedHidden);
+        int32_t const seatedOffset = kExecutionRow * kStride * kHidden;
+        EXPECT_EQ(carried[seatedOffset], 30.0F) << "compacted=" << compacted;
+        EXPECT_EQ(carried[seatedOffset + 1], 31.0F) << "compacted=" << compacted;
+        EXPECT_EQ(copyDeviceToHost<int32_t>(acceptLength)[kExecutionRow], 1);
+        EXPECT_EQ(copyDeviceToHost<int32_t>(acceptedTokenIds)[kExecutionRow * 4], 7);
+    }
+
+    CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 // Given two slots whose DDTree rounds kept 3 and 1 nodes (root included) of a 64-node verify tree,
 // When their accepted tokens are appended with those valid node counts,
 // Then each slot is charged its kept nodes minus the root as proposed drafts, not the tree capacity.

@@ -383,11 +383,12 @@ bool Gemma4MTPDecoder::seatRow(DecodingInferenceContext& context, int32_t execut
     // The assistant has no KV of its own (it reads the target's), so seating is the seed alone: the first sampled
     // token with the target hidden state at the last prompt position, as a resident whose verification accepted
     // one token.
-    check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape(
-                     {context.effectivePrefillLengths[0], mRuntime.deployment.specConfig->baseOutputHiddenDim}),
+    bool const compacted = mRuntime.deployment.base.compactedPrefillHidden;
+    check::check(mRuntime.base.pipelineIO.baseHiddenStates.reshape({compacted ? 1 : context.effectivePrefillLengths[0],
+                     mRuntime.deployment.specConfig->baseOutputHiddenDim}),
         "Tensor reshape failed");
     decoder_utils::seatAcceptedSpan(context, executionRow, mAcceptedTokenIds, mAcceptLength, mHostSeatStaging,
-        mAcceptedHiddenStates, mAcceptCapacity, mRuntime.base.pipelineIO.baseHiddenStates, context.stream);
+        mAcceptedHiddenStates, mAcceptCapacity, mRuntime.base.pipelineIO.baseHiddenStates, context.stream, compacted);
     mHostAcceptLengths.dataPointer<int32_t>()[executionRow] = 1;
     mDraftPrimed = true;
     return true;

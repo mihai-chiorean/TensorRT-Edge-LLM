@@ -299,7 +299,7 @@ void copyHiddenRowsStrided(Tensor& destination, int32_t destinationStride, Tenso
 
 void seatAcceptedSpan(DecodingInferenceContext const& context, int32_t executionRow, Tensor& acceptedTokenIds,
     Tensor& acceptLength, Tensor& hostSeatStaging, Tensor& acceptedHiddenStates, int32_t hiddenStride,
-    Tensor const& prefillHiddenStates, cudaStream_t stream)
+    Tensor const& prefillHiddenStates, cudaStream_t stream, bool compactedPrefillHidden)
 {
     check::check(context.activeBatchSize == 1 && !context.tokenIds.empty() && !context.effectivePrefillLengths.empty(),
         "seatAcceptedSpan runs inside the seated row's batch-one projection");
@@ -307,7 +307,8 @@ void seatAcceptedSpan(DecodingInferenceContext const& context, int32_t execution
     int32_t const sampledToken = context.tokenIds[0].back();
     int32_t const maxAcceptDepth = static_cast<int32_t>(acceptedTokenIds.getShape()[1]);
     auto const prefillShape = prefillHiddenStates.getShape();
-    check::check(prefillShape.getNumDims() == 2 && prefillShape[0] >= prefillLength && prefillLength > 0
+    int32_t const sourceRow = compactedPrefillHidden ? 0 : prefillLength - 1;
+    check::check(prefillShape.getNumDims() == 2 && prefillShape[0] > sourceRow && prefillLength > 0
             && prefillHiddenStates.getDataType() == acceptedHiddenStates.getDataType(),
         "seatAcceptedSpan: the prefill hidden states do not cover the seated prompt");
     int64_t const hiddenSize = prefillShape[1];
@@ -330,7 +331,7 @@ void seatAcceptedSpan(DecodingInferenceContext const& context, int32_t execution
     size_t const rowBytes = static_cast<size_t>(hiddenSize) * elementBytes;
     CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(acceptedHiddenStates.rawPointer())
             + static_cast<size_t>(executionRow) * static_cast<size_t>(hiddenStride) * rowBytes,
-        static_cast<char const*>(prefillHiddenStates.rawPointer()) + static_cast<size_t>(prefillLength - 1) * rowBytes,
+        static_cast<char const*>(prefillHiddenStates.rawPointer()) + static_cast<size_t>(sourceRow) * rowBytes,
         rowBytes, cudaMemcpyDeviceToDevice, stream));
 }
 

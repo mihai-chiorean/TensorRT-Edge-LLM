@@ -180,10 +180,11 @@ RaggedExecutionBatch buildSpecPrefillRaggedBatch(
 //! decoder's carried tensors, staged through @p hostSeatStaging, a pinned [B, 2] INT32 tensor only seating writes
 //! (every seat follows the seated prefill's synchronization, so an earlier seat's copies have run). @p
 //! acceptedHiddenStates holds @p hiddenStride hidden rows per execution row, and @p prefillHiddenStates the seated
-//! prefill's hidden states, one row per token.
+//! prefill's hidden states, one row per token, or only the last prompt position's row when @p compactedPrefillHidden
+//! (an engine that writes one hidden row per sequence).
 void seatAcceptedSpan(DecodingInferenceContext const& context, int32_t executionRow, Tensor& acceptedTokenIds,
     Tensor& acceptLength, Tensor& hostSeatStaging, Tensor& acceptedHiddenStates, int32_t hiddenStride,
-    Tensor const& prefillHiddenStates, cudaStream_t stream);
+    Tensor const& prefillHiddenStates, cudaStream_t stream, bool compactedPrefillHidden = false);
 
 //! @brief Copy the leading @p elements elements of @p source into @p destination, of the same data type.
 void copyLeadingElements(Tensor& destination, Tensor const& source, int64_t elements, cudaStream_t stream);
