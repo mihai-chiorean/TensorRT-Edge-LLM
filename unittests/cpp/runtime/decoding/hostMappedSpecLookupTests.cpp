@@ -23,6 +23,7 @@
 #include "runtime/decoding/decodingStrategy.h"
 #include "runtime/decoding/guidedDecoder.h"
 #include "runtime/decoding/logitBias.h"
+#include "runtime/decoding/penalty.h"
 #include "runtime/decoding/specPleStaging.h"
 #include "scratchDir.h"
 #include "substituteEngine.h"
@@ -75,14 +76,14 @@ protected:
 
         HybridCacheManager::Config cacheConfig{};
         cacheConfig.maxBatchSize = kBatch;
-        cacheConfig.layerTypes = {HybridCacheManager::LayerType::kAttention};
+        cacheConfig.layerIsAttention = {true};
         cacheConfig.kvConfig = {1, 2, 128, {{1, 64}}, trt_edgellm::DataType::kHALF};
         mCache = std::make_unique<HybridCacheManager>(cacheConfig, mStream);
         mPreprocessor = std::make_unique<EmbeddingPreprocessor>(mHostEmbedding, mDeployment.base);
         mRuntime.reset(new DecodingRuntimeContext{mDeployment, kBatch, mCheckpoint, mCheckpoint,
             {mExecutor, mTensorMap, mShared, *mCache, mIo, {}},
             {mStepPreparer, *mPreprocessor, mHostEmbedding, mUnused, mUnused, mUnused, nullptr, nullptr, nullptr},
-            mTokenizer, mBias, mGuided,
+            mTokenizer, mBias, mPenalty, mGuided,
             {mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused},
             {mUnused, mUnused, mUnused, mUnused, mUnused}});
     }
@@ -133,6 +134,7 @@ protected:
     trt_edgellm::tokenizer::Tokenizer mTokenizer;
     GuidedDecoder mGuided;
     LogitBias mBias;
+    Penalty mPenalty;
     Tensor mUnused;
     std::filesystem::path mCheckpoint;
     std::unique_ptr<EmbeddingPreprocessor> mPreprocessor;
@@ -203,7 +205,8 @@ TEST_F(HostMappedSpecLookupTest, DeviceTableNeedsNoHostIds)
     DecodingRuntimeContext deviceRuntime{mDeployment, kBatch, mCheckpoint, mCheckpoint,
         {mExecutor, mTensorMap, mShared, *mCache, mIo, {}},
         {mStepPreparer, devicePreprocessor, mDeviceEmbedding, mUnused, mUnused, mUnused, nullptr, nullptr, nullptr},
-        mTokenizer, mBias, mGuided, {mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused},
+        mTokenizer, mBias, mPenalty, mGuided,
+        {mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused, mUnused},
         {mUnused, mUnused, mUnused, mUnused, mUnused}};
     Tensor ids({kBatch, 1}, DeviceType::kGPU, trt_edgellm::DataType::kINT32);
     copyHostToDevice<int32_t>(ids, {9, 2});
