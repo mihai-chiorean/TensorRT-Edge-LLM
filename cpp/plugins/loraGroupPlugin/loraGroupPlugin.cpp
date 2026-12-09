@@ -18,6 +18,7 @@
 #include "loraGroupPlugin.h"
 
 #include "common/logger.h"
+#include "kernels/loraKernels/loraDeltaKernels.h"
 #include "kernels/loraKernels/loraGroupKernels.h"
 
 #include <algorithm>
@@ -204,9 +205,20 @@ bool LoraGroupPlugin::supportsFormatCombination(
     return d.dims.nbDims == inOut[pos - 3 * n - 1].desc.dims.nbDims; // out_i like base_i
 }
 
-int32_t LoraGroupPlugin::configurePlugin(DynamicPluginTensorDesc const* /*in*/, int32_t /*nbInputs*/,
+int32_t LoraGroupPlugin::configurePlugin(DynamicPluginTensorDesc const* in, int32_t /*nbInputs*/,
     DynamicPluginTensorDesc const* /*out*/, int32_t /*nbOutputs*/) noexcept
 {
+    int32_t const n = mNumTargets;
+    for (int32_t i = 0; i < n; ++i)
+    {
+        int64_t const maxRank = in[n + 1 + i].max.d[1];
+        if (maxRank > kernels::kLoraMaxRank)
+        {
+            LOG_ERROR("LoraGroupPlugin %s: target %d profiles rank %lld, above the kernel maximum %d",
+                mLayerName.c_str(), i, static_cast<long long>(maxRank), kernels::kLoraMaxRank);
+            return -1;
+        }
+    }
     return 0;
 }
 

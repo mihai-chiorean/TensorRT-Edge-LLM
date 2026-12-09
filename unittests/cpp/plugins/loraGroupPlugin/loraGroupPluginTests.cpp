@@ -22,6 +22,7 @@
  * when not in place).
  */
 
+#include "kernels/loraKernels/loraDeltaKernels.h"
 #include "testPluginLoader.h"
 
 #include <NvInfer.h>
@@ -94,6 +95,34 @@ PluginTensorDesc desc2d(int64_t rows, int64_t cols)
     d.type = DataType::kHALF;
     d.format = TensorFormat::kLINEAR;
     return d;
+}
+
+// Given a one-target group whose adapter inputs are profiled at a maximum rank,
+// When the plugin is configured,
+// Then the kernel maximum is accepted and one rank above it is refused at build time.
+TEST(LoraGroupPluginContract, ProfileRankAboveTheKernelMaximumIsRefused)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    auto plugin = createGroup(1, 1);
+    ASSERT_NE(plugin, nullptr);
+    auto* build = static_cast<IPluginV3OneBuildV2*>(plugin->getCapabilityInterface(PluginCapabilityType::kBUILD));
+    auto configure = [&](int64_t rank) {
+        auto fixed = [](PluginTensorDesc const& d) {
+            DynamicPluginTensorDesc dynamic{};
+            dynamic.desc = d;
+            dynamic.min = d.dims;
+            dynamic.opt = d.dims;
+            dynamic.max = d.dims;
+            return dynamic;
+        };
+        // base, x, A [K, rank], B [rank, N]
+        std::array<DynamicPluginTensorDesc, 4> const in{
+            fixed(desc2d(8, 16)), fixed(desc2d(8, 16)), fixed(desc2d(16, rank)), fixed(desc2d(rank, 16))};
+        std::array<DynamicPluginTensorDesc, 1> const out{fixed(desc2d(8, 16))};
+        return build->configurePlugin(in.data(), static_cast<int32_t>(in.size()), out.data(), 1);
+    };
+    EXPECT_EQ(configure(kernels::kLoraMaxRank), 0);
+    EXPECT_NE(configure(kernels::kLoraMaxRank + 1), 0);
 }
 
 std::vector<__half> randomHalf(size_t n, float scale, std::mt19937& gen)
