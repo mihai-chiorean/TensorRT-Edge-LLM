@@ -51,7 +51,11 @@ Each compiled variant exports one C function with the signature:
   resets each lock to 0, so the buffer is reusable across launches with no
   per-call memset.
 - `group_size` — runtime `Int32` quantization group size; the shipped artifact
-  accepts multiples of 64 that divide `K`.
+  accepts multiples of 64 that divide `K`. The wrapper turns it into a
+  multiplier on the host and the kernel finds the scale row of a K tile with a
+  multiply and a shift (`int4_scale_row.py`), so the main loop has no integer
+  division. This holds for `K < 65536`. The `_g32` set indexes its rows with
+  trace-time constants and does not read the argument.
 - `swizzle` — runtime `Int32` grouped-M rasterization width (`1` = none).
 
 ## Baked configuration space (32 GEMM variants)
@@ -76,8 +80,8 @@ the form `int4_fp16_gemm_<tile>_s<stages>_sk<splitk>` serve group sizes 64 and
 128 (one scale row per K-tile), and `..._g32` serves group 32 (two rows per
 K-tile), 32 GEMM functions in total. Both sets share the fragment weight layout.
 The plugin selects the set by its `group_size` attribute; the tactic table is
-shared. A `_g32` wrapper generated with the group size baked in has no
-`group_size` argument; the plugin and the C++ tests accept both forms.
+shared. A `_g32` wrapper generated without the `group_size` argument is also
+accepted by the plugin and the C++ tests.
 
 ### Important: split-K correctness contract
 
