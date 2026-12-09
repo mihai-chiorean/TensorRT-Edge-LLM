@@ -423,3 +423,37 @@ A rank-16 engine decodes about 40 % slower than the rank-0 engine on every
 request, with or without an adapter selected, and its context arena is
 437 MiB larger. See `JP72-ENGINE-BENCH.md` §10. Keep production engines at
 rank 0.
+
+## Addendum: SM87 CuTe DSL artifact on the 0.12.1 line
+
+The fork's SM87 artifact is the in-tree
+`kernelSrcs/cuteDSLPrebuilt/cutedsl_aarch64_sm_87_cuda13.tar.gz` with its
+`.sha256`; nothing is downloaded. It replaces upstream 0.12.1's tarball, which
+has no group-32 (`_g32`) members, so Gemma 4 group-32 checkpoints would not
+build against it.
+
+| Item | Value |
+|---|---|
+| Tarball sha256 | `0ba7b668c5db36d3793cad138b7a132dc43954d689e8203ee286546927697d46` (carries a build date, so a regenerated tarball hashes differently) |
+| `sm_87/libcutedsl_aarch64.a` | 7,057,274 B, sha256 `32b157da2e775463f7d7471634a6edf71ba0069619e0867f312d24355881c4ef` (reproducible) |
+| Members | 165: the 141 members of upstream 0.12.1's archive, byte-identical, plus 24 `int4_fp16_gemm*_g32` objects |
+| Generated from | this line's `kernelSrcs/` (`build_cutedsl.py --kernels ALL --gpu_arch sm_87 --arch aarch64 --cuda-version 13`), CuTe DSL 4.8.0, host CUDA 13.0.88 |
+
+The `_g32` objects bake the group size (see
+`kernelSrcs/int4_fp16_gemm_cutedsl/README.md`).
+
+How a build picks it up: when `cpp/kernels/cuteDSLArtifact/aarch64/sm_87/metadata.json`
+does not exist, CMake (`cmake/CuteDsl.cmake`) extracts the tarball there once.
+An existing extraction is used as is, even if it came from another checkout or
+an older tarball. After switching branches or pulling a new tarball, remove it
+and configure again:
+
+```bash
+rm -rf cpp/kernels/cuteDSLArtifact/aarch64/sm_87
+cmake -S . -B build ...   # prints "CuTe DSL: extracting prebuilt from ..."
+```
+
+Check the result: configure prints `CuTe DSL: group-32 INT4 W4A16 variants
+found - CUTE_DSL_INT4_FP16_GEMM_G32_ENABLED set`, and
+`ar t cpp/kernels/cuteDSLArtifact/aarch64/sm_87/libcutedsl_aarch64.a | grep -c _g32`
+prints 24.
