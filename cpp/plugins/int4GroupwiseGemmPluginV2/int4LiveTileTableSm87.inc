@@ -6,6 +6,8 @@
 // output; regenerate instead of editing.
 // Measured 2026-12-09 on a Jetson AGX Orin 64 GB (JetPack 7.2, MAXN), two runs: Gemma 4 E4B decoder
 // shapes, group size 32, M 1..8192 (LM head 1..64).
+// Kernels: the _g32 objects of kernelSrcs/cuteDSLPrebuilt/cutedsl_aarch64_sm_87_cuda13.tar.gz on the 0.12.1
+// line (group size baked, CuTe DSL 4.8.0; libcutedsl_aarch64.a sha256 32b157da2e77...).
 // {N, K, group size, max M, {tile M, stages, split-K}}
 {256, 2560, 32, 32, {16, 4, 4}},
 {256, 2560, 32, 64, {16, 4, 2}},

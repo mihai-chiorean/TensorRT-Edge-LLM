@@ -440,7 +440,9 @@ build against it.
 | Generated from | this line's `kernelSrcs/` (`build_cutedsl.py --kernels ALL --gpu_arch sm_87 --arch aarch64 --cuda-version 13`), CuTe DSL 4.8.0, host CUDA 13.0.88 |
 
 The `_g32` objects bake the group size (see
-`kernelSrcs/int4_fp16_gemm_cutedsl/README.md`).
+`kernelSrcs/int4_fp16_gemm_cutedsl/README.md`). The INT4 live-tile table
+`cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm87.inc` was measured
+on these objects; regenerate it when the artifact changes.
 
 How a build picks it up: when `cpp/kernels/cuteDSLArtifact/aarch64/sm_87/metadata.json`
 does not exist, CMake (`cmake/CuteDsl.cmake`) extracts the tarball there once.
