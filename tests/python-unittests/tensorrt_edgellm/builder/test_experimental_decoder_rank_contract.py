@@ -471,9 +471,8 @@ def test_phi4_multimodal_mlp_slices_token_major_activations():
 def _dynamic_lora_prefixes(monkeypatch, options, prefixes):
     """Prefixes that receive runtime LoRA inputs when built with ``options``."""
     recorded = []
-    monkeypatch.setattr(F,
-                        "linear_from_weights",
-                        lambda hidden, descriptor, rank, name="": hidden)
+    monkeypatch.setattr(F, "linear_from_weights",
+                        lambda hidden, descriptor, rank, **_: hidden)
     monkeypatch.setattr(
         F, "dynamic_lora", lambda hidden, output, prefix, *args: recorded.
         append(prefix) or output)
