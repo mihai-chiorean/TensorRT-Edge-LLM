@@ -436,9 +436,14 @@ struct alignas(128) SharedMem
 };
 
 constexpr uint32_t kSmemSize = sizeof(SharedMem);
-CUBIN_EXPORT __device__ uint32_t smemSize = kSmemSize;
+// The E4M3 conversion table, when the kernel needs one, sits in front of SharedMem.
+constexpr uint32_t e4m3LutSmemBytes
+    = XQA_E4M3_SMEM_LUT && mha::is_same_v<InputElem, half> && isFp8E4M3<CacheElem> ? e4m3LutEntries * sizeof(uint16_t)
+                                                                                   : 0U;
+constexpr uint32_t kSmemSizeWithLut = kSmemSize + e4m3LutSmemBytes;
+CUBIN_EXPORT __device__ uint32_t smemSize = kSmemSizeWithLut;
 #ifdef __CUDA_ARCH__
-static_assert(kSmemSize < kMAX_SMEM_SIZE);
+static_assert(kSmemSizeWithLut < kMAX_SMEM_SIZE);
 #endif
 
 #if 0
@@ -1619,7 +1624,17 @@ CUBIN_EXPORT __global__
     // Each KV split is one CTA or a D512 cluster; cluster ranks partition the head dimension.
     assert(gridDim.z == batchSize && gridDim.y == nbKHeads);
     extern __shared__ char smemByteBuf[];
-    SharedMem& smem = *reinterpret_cast<SharedMem*>(&smemByteBuf[0]);
+    SharedMem& smem = *reinterpret_cast<SharedMem*>(&smemByteBuf[e4m3LutSmemBytes]);
+    if constexpr (e4m3LutSmemBytes != 0U)
+    {
+        static_assert(ctaSize >= e4m3LutEntries);
+        uint32_t const idxThrd = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        if (idxThrd < e4m3LutEntries)
+        {
+            reinterpret_cast<uint16_t*>(smemByteBuf)[idxThrd] = e4m3ToF16Bits(idxThrd);
+        }
+        __syncthreads();
+    }
 
     uint32_t const idxReq = blockIdx.z;
 #if SPEC_DEC

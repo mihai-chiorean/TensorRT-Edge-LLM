@@ -810,6 +810,51 @@ __device__ __host__ inline void assertClose(half a, half b, float threshold = 0.
     assertClose(__half2float(a), __half2float(b), threshold);
 }
 
+// Below SM89 there is no PTX E4M3 conversion, and the cuda_fp8.h fallback branches on every element. Kernels that
+// read an E4M3 cache into FP16 there keep the 256 FP16 results in a table at the start of shared memory.
+#if (defined __CUDA_ARCH__) && (__CUDA_ARCH__ < 890)
+#define XQA_E4M3_SMEM_LUT 1
+#else
+#define XQA_E4M3_SMEM_LUT 0
+#endif
+
+constexpr uint32_t e4m3LutEntries = 256;
+
+// Bit-identical to cuda_fp8.h __nv_cvt_fp8_to_halfraw(x, __NV_E4M3) for all 256 codes, NaN and subnormals included.
+constexpr uint16_t e4m3ToF16Bits(uint32_t x)
+{
+    uint32_t const sign = (x & 0x80U) << 8U;
+    uint32_t const exponent = (x >> 3U) & 0xFU;
+    uint32_t mantissa = x & 7U;
+    if ((x & 0x7FU) == 0x7FU)
+    {
+        return 0x7FFFU;
+    }
+    if (exponent != 0U)
+    {
+        return static_cast<uint16_t>(sign | ((exponent + 8U) << 10U) | (mantissa << 7U));
+    }
+    if (mantissa == 0U)
+    {
+        return static_cast<uint16_t>(sign);
+    }
+    uint32_t f16Exponent = 8U;
+    while ((mantissa & 4U) == 0U)
+    {
+        mantissa <<= 1U;
+        f16Exponent--;
+    }
+    return static_cast<uint16_t>(sign | (f16Exponent << 10U) | ((mantissa & 3U) << 8U));
+}
+
+#if XQA_E4M3_SMEM_LUT
+__device__ inline uint32_t loadE4m3LutEntry(uint32_t code)
+{
+    extern __shared__ char smemByteBuf[];
+    return reinterpret_cast<uint16_t const*>(smemByteBuf)[code];
+}
+#endif
+
 template <typename InputElem, typename CacheElem>
 __device__ inline Vec<uint32_t, 2> convertKCacheWordToF16(uint32_t i8data)
 {
@@ -827,6 +872,14 @@ __device__ inline Vec<uint32_t, 2> convertKCacheWordToF16(uint32_t i8data)
             "}"
             : "=r"(dst[0]), "=r"(dst[1])
             : "h"(src[0]), "h"(src[1]));
+        return ret;
+    }
+#endif
+#if XQA_E4M3_SMEM_LUT
+    if constexpr (mha::is_same_v<InputElem, half> && isFp8E4M3<CacheElem>)
+    {
+        ret[0] = loadE4m3LutEntry(i8data & 0xFFU) | (loadE4m3LutEntry((i8data >> 8U) & 0xFFU) << 16U);
+        ret[1] = loadE4m3LutEntry((i8data >> 16U) & 0xFFU) | (loadE4m3LutEntry(i8data >> 24U) << 16U);
         return ret;
     }
 #endif
@@ -863,6 +916,14 @@ __device__ inline Vec<uint32_t, 2> convertVCacheWordToF16(uint32_t i8data)
             "}"
             : "=r"(dst[0]), "=r"(dst[1])
             : "r"(i8data));
+        return ret;
+    }
+#endif
+#if XQA_E4M3_SMEM_LUT
+    if constexpr (mha::is_same_v<InputElem, half> && isFp8E4M3<CacheElem>)
+    {
+        ret[0] = loadE4m3LutEntry(i8data & 0xFFU) | (loadE4m3LutEntry((i8data >> 16U) & 0xFFU) << 16U);
+        ret[1] = loadE4m3LutEntry((i8data >> 8U) & 0xFFU) | (loadE4m3LutEntry(i8data >> 24U) << 16U);
         return ret;
     }
 #endif

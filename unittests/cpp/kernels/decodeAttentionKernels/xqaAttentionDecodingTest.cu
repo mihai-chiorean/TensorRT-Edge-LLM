@@ -678,6 +678,76 @@ TEST(XQAAttentionDecodingFP8Test, configurableAttentionScale)
 {
     TestXQAAttentionDecodingAccuracy(1, 8, 2, 128, 256, true, 0, 0.37F);
 }
+
+// One cached token gets attention weight exactly 1, so with unit scales the output is the kernel's E4M3 -> FP16
+// conversion of that token's V. V carries every E4M3 code; the oracle is the cuda_fp8.h host conversion.
+TEST(XQAAttentionDecodingFP8Test, decodesEveryE4m3Code)
+{
+    constexpr int32_t kQ_HEADS{8};
+    constexpr int32_t kKV_HEADS{2};
+    constexpr int32_t kCAPACITY{128};
+    int32_t smVersion = getSMVersion();
+    applyThorSMRenumberWAR(smVersion);
+    // NaN codes would make every output of the head NaN; they map to zero here.
+    auto const codeAt = [](int32_t kvHead, int32_t d) -> uint8_t {
+        uint8_t const code = static_cast<uint8_t>(d + 97 * kvHead);
+        return (code & 0x7FU) == 0x7FU ? 0U : code;
+    };
+    for (int32_t const headSize : {256, 512})
+    {
+        ASSERT_TRUE(canCompileXQAKernel(kQ_HEADS, kKV_HEADS, headSize, smVersion, DataType::kHALF, DataType::kFP8));
+        ASSERT_TRUE(loadXQAJitKernelForTest(
+            smVersion, DataType::kHALF, DataType::kFP8, headSize, kQ_HEADS, kKV_HEADS, false, false));
+
+        // [2, Hkv, S, D], token 0 only.
+        std::vector<uint8_t> kv(static_cast<size_t>(2) * kKV_HEADS * kCAPACITY * headSize, 0U);
+        for (int32_t kvHead = 0; kvHead < kKV_HEADS; ++kvHead)
+        {
+            for (int32_t d = 0; d < headSize; ++d)
+            {
+                size_t const kIdx = static_cast<size_t>(kvHead) * kCAPACITY * headSize + d;
+                size_t const vIdx = static_cast<size_t>(kKV_HEADS + kvHead) * kCAPACITY * headSize + d;
+                kv[kIdx] = codeAt(kvHead, d + 31);
+                kv[vIdx] = codeAt(kvHead, d);
+            }
+        }
+        thrust::device_vector<uint8_t> kvDevice(kv);
+        std::vector<half> q(static_cast<size_t>(kQ_HEADS) * headSize);
+        for (size_t i = 0; i < q.size(); ++i)
+        {
+            q[i] = __float2half(0.01F * static_cast<float>(static_cast<int32_t>(i % 13U) - 6));
+        }
+        thrust::device_vector<half> qDevice(q);
+        thrust::device_vector<half> outDevice(q.size(), __float2half(-1.0F));
+        thrust::device_vector<int32_t> kvLengthDevice(1, 1);
+
+        DecoderXQARunner runner(DataType::kHALF, DataType::kFP8, 1, kQ_HEADS, kKV_HEADS, headSize, smVersion);
+        auto params = runner.initXQAParams();
+        params.qInputPtr = thrust::raw_pointer_cast(qDevice.data());
+        params.kvCache.data = thrust::raw_pointer_cast(kvDevice.data());
+        params.kvCache.sequence_lengths = thrust::raw_pointer_cast(kvLengthDevice.data());
+        params.kvCache.capacity = kCAPACITY;
+        params.output = thrust::raw_pointer_cast(outDevice.data());
+        params.attentionScale = 1.0F / std::sqrt(static_cast<float>(headSize));
+        cudaStream_t stream{nullptr};
+        runner.dispatchXQAKernel(params, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        thrust::host_vector<half> out(outDevice);
+        int32_t const qHeadsPerKv = kQ_HEADS / kKV_HEADS;
+        for (int32_t qHead = 0; qHead < kQ_HEADS; ++qHead)
+        {
+            for (int32_t d = 0; d < headSize; ++d)
+            {
+                __half_raw const expectedRaw = __nv_cvt_fp8_to_halfraw(codeAt(qHead / qHeadsPerKv, d), __NV_E4M3);
+                half expected;
+                std::memcpy(&expected, &expectedRaw, sizeof(expected));
+                ASSERT_EQ(__half2float(out[static_cast<size_t>(qHead) * headSize + d]), __half2float(expected))
+                    << "head_dim " << headSize << ", q head " << qHead << ", element " << d;
+            }
+        }
+    }
+}
 #endif
 
 TEST(XQAAttentionDecodingTest, multiBlockGraphReplay)
