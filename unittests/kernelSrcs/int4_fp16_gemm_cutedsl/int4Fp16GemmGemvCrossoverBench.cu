@@ -17,13 +17,18 @@
 
 // Kernel-level timing table for the INT4 (W4A16) FP16 CuTe DSL GEMV variants
 // (M = 1..8) against every compiled GEMM tile variant, over the INT4 (N, K)
-// shapes of the exported Gemma 4 E2B decoder and the M values the plugin sees
-// (M = 1 decode, small M for speculative verification rows and short prefills).
-// Each group size compiled into the artifact is timed. Drives the AOT artifact
-// directly like the correctness tests and reports every output's error against
-// an FP32 host reference, so the table also documents output equivalence. It is
-// a measurement, not a regression test: it runs only when
-// EDGELLM_INT4_CROSSOVER_BENCH is set.
+// shapes of the exported Gemma 4 E2B and E4B decoders and the M values the
+// plugin sees (M = 1 decode, speculative verification rows, prefill). Each group
+// size compiled into the artifact is timed. Drives the AOT artifact directly
+// like the correctness tests and reports every output's error against an FP32
+// host reference, so the table also documents output equivalence. It is a
+// measurement, not a regression test: it runs only when
+// EDGELLM_INT4_CROSSOVER_BENCH is set. Its output is the input of
+// scripts/int4_live_tile_table.py, which writes the plugin's live-tile table.
+//
+// Optional filters: EDGELLM_INT4_BENCH_MODEL (e2b or e4b), EDGELLM_INT4_BENCH_GROUP
+// (32 or 128), EDGELLM_INT4_BENCH_ROLE (one role name) and EDGELLM_INT4_BENCH_MAX_M
+// (default 128).
 
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
 
@@ -66,6 +71,8 @@ namespace
 constexpr int32_t kBN = 128;
 constexpr int32_t kBK = 64;
 constexpr int32_t kLaunchesPerSample = 20;
+// Largest M that still gets kLaunchesPerSample launches in one sample.
+constexpr int32_t kFullSampleMaxM = 128;
 constexpr int32_t kSamples = 15;
 // DVFS lowers the GPU clock while the host computes each shape's reference, so
 // every kernel runs back to back before it is sampled.
@@ -438,36 +445,67 @@ std::vector<uint32_t> repackWeights(std::vector<uint8_t> const& qweight, int32_t
 
 struct Shape
 {
+    char const* model;
     char const* role;
-    int32_t count; // INT4 layers of this shape in the exported E2B decoder
+    int32_t count; // INT4 layers of this shape in the exported decoder
     int32_t N;
     int32_t K;
     int32_t maxM;
 };
 
+constexpr int32_t kPrefillMaxM = 8192;
+// The LM head only sees decode and verification rows.
+constexpr int32_t kLmHeadMaxM = 64;
+
 // The down_proj and lm_head shapes are INT4 only in recipes that quantize them.
 std::vector<Shape> benchShapes()
 {
     return {
-        {"gate_up_wide", 40, 12288, 1536, 128},
-        {"gate_up", 30, 6144, 1536, 128},
-        {"q_local", 28, 2048, 1536, 128},
-        {"o_local", 28, 1536, 2048, 128},
-        {"kv_local_ple_gate", 59, 256, 1536, 128},
-        {"ple_back", 35, 1536, 256, 128},
-        {"q_global", 7, 4096, 1536, 128},
-        {"o_global", 7, 1536, 4096, 128},
-        {"kv_global", 6, 512, 1536, 128},
-        {"ple_proj", 1, 8960, 1536, 128},
-        {"down_wide", 20, 1536, 12288, 128},
-        {"down", 15, 1536, 6144, 128},
-        {"lm_head", 1, 262144, 1536, 16},
+        {"e2b", "gate_up_wide", 40, 12288, 1536, kPrefillMaxM},
+        {"e2b", "gate_up", 30, 6144, 1536, kPrefillMaxM},
+        {"e2b", "q_local", 28, 2048, 1536, kPrefillMaxM},
+        {"e2b", "o_local", 28, 1536, 2048, kPrefillMaxM},
+        {"e2b", "kv_local_ple_gate", 59, 256, 1536, kPrefillMaxM},
+        {"e2b", "ple_back", 35, 1536, 256, kPrefillMaxM},
+        {"e2b", "q_global", 7, 4096, 1536, kPrefillMaxM},
+        {"e2b", "o_global", 7, 1536, 4096, kPrefillMaxM},
+        {"e2b", "kv_global", 6, 512, 1536, kPrefillMaxM},
+        {"e2b", "ple_proj", 1, 8960, 1536, kPrefillMaxM},
+        {"e2b", "down_wide", 20, 1536, 12288, kPrefillMaxM},
+        {"e2b", "down", 15, 1536, 6144, kPrefillMaxM},
+        {"e2b", "lm_head", 1, 262144, 1536, kLmHeadMaxM},
+        {"e4b", "gate_up", 84, 10240, 2560, kPrefillMaxM},
+        {"e4b", "down", 42, 2560, 10240, kPrefillMaxM},
+        {"e4b", "q_local", 35, 2048, 2560, kPrefillMaxM},
+        {"e4b", "o_local", 35, 2560, 2048, kPrefillMaxM},
+        {"e4b", "kv_local", 40, 512, 2560, kPrefillMaxM},
+        {"e4b", "ple_gate", 42, 256, 2560, kPrefillMaxM},
+        {"e4b", "ple_back", 42, 2560, 256, kPrefillMaxM},
+        {"e4b", "q_global", 7, 4096, 2560, kPrefillMaxM},
+        {"e4b", "o_global", 7, 2560, 4096, kPrefillMaxM},
+        {"e4b", "kv_global", 8, 1024, 2560, kPrefillMaxM},
+        {"e4b", "ple_proj", 1, 10752, 2560, kPrefillMaxM},
+        {"e4b", "lm_head", 1, 262144, 2560, kLmHeadMaxM},
     };
 }
 
+// Every multiple of 16 up to 64 is listed: the tile count of each variant, and
+// with it the ranking, can change at each of them.
 std::vector<int32_t> benchMs()
 {
-    return {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 64, 128};
+    return {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 8192};
+}
+
+bool envMatches(char const* name, char const* value)
+{
+    char const* const filter = std::getenv(name);
+    return filter == nullptr || std::strcmp(filter, value) == 0;
+}
+
+int32_t envInt(char const* name, int32_t fallback)
+{
+    char const* const value = std::getenv(name);
+    return value == nullptr ? fallback : std::atoi(value);
 }
 
 // Row 0 of A is the same for every M, so row 0 of any output can be compared
@@ -529,7 +567,9 @@ TEST(Int4Fp16GemmGemvCrossoverBench, TimingTable)
     ASSERT_CUDA_OK(cudaEventCreate(&stop));
 
     std::printf(
-        "int4_crossover,sm,group,role,count,N,K,M,kernel,median_us,rel_err,ref,copies,row0_diff_vs_gemv_m1,gpu_mhz\n");
+        "int4_crossover,sm,group,model,role,count,N,K,M,kernel,median_us,rel_err,ref,copies,row0_diff_vs_gemv_m1,"
+        "gpu_mhz\n");
+    int32_t const benchMaxM = envInt("EDGELLM_INT4_BENCH_MAX_M", 128);
     std::vector<GemmVariant> const variants = gemmVariants();
     std::vector<int32_t> groupSizes{128};
     if (kHasGroup32)
@@ -539,13 +579,22 @@ TEST(Int4Fp16GemmGemvCrossoverBench, TimingTable)
 
     for (int32_t const groupSize : groupSizes)
     {
+        if (!envMatches("EDGELLM_INT4_BENCH_GROUP", std::to_string(groupSize).c_str()))
+        {
+            continue;
+        }
         for (Shape const& shape : benchShapes())
         {
+            if (!envMatches("EDGELLM_INT4_BENCH_MODEL", shape.model)
+                || !envMatches("EDGELLM_INT4_BENCH_ROLE", shape.role))
+            {
+                continue;
+            }
             std::mt19937 rng(42);
             std::uniform_real_distribution<float> aDist(-1.f, 1.f);
             std::uniform_real_distribution<float> scaleDist(0.01f, 0.2f);
             std::uniform_int_distribution<int32_t> byteDist(0, 255);
-            int32_t const N = shape.N, K = shape.K, maxM = shape.maxM;
+            int32_t const N = shape.N, K = shape.K, maxM = std::min(shape.maxM, benchMaxM);
             int32_t const scaleRows = ceilDiv(K, groupSize);
             std::vector<half> hA(static_cast<size_t>(maxM) * K);
             std::vector<uint8_t> hQW(static_cast<size_t>((N + 1) / 2) * K);
@@ -600,7 +649,9 @@ TEST(Int4Fp16GemmGemvCrossoverBench, TimingTable)
                 // so the memset is part of the timed region. One sample replays a CUDA graph of the rotating
                 // launches, as the runtime replays the engine, so host submission gaps are not timed. The graph
                 // holds whole rotations, so consecutive replays keep every copy's reuse distance.
-                int32_t const launchesPerSample = copies * ((kLaunchesPerSample + copies - 1) / copies);
+                // Wide prefills take milliseconds per launch; they need fewer launches for a stable median.
+                int32_t const wanted = std::clamp(kLaunchesPerSample * kFullSampleMaxM / M, 1, kLaunchesPerSample);
+                int32_t const launchesPerSample = copies * ((wanted + copies - 1) / copies);
                 auto timed = [&](auto const& launch) -> float {
                     cudaGraph_t graph{};
                     cudaGraphExec_t graphExec{};
@@ -678,8 +729,8 @@ TEST(Int4Fp16GemmGemvCrossoverBench, TimingTable)
                 }
                 auto report = [&](std::string const& kernel, float us, std::vector<half> const& out) {
                     float const err = (us < 0.f || ref.empty()) ? -1.f : relativeError(out, ref);
-                    std::printf("int4_crossover,sm%d%d,%d,%s,%d,%d,%d,%d,%s,%.2f,%.5f,%s,%d,%d,%d\n", smMajor, smMinor,
-                        groupSize, shape.role, shape.count, N, K, M, kernel.c_str(), us, err,
+                    std::printf("int4_crossover,sm%d%d,%d,%s,%s,%d,%d,%d,%d,%s,%.2f,%.5f,%s,%d,%d,%d\n", smMajor,
+                        smMinor, groupSize, shape.model, shape.role, shape.count, N, K, M, kernel.c_str(), us, err,
                         us < 0.f ? "launch_failed" : refName, copies, rowZeroMismatches(out, decodeRow, N),
                         gpuClockMHz());
                 };
