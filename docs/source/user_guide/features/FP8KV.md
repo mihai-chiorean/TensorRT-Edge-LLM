@@ -155,6 +155,48 @@ Benchmarks were collected on Thor (SM110): causal masking, persistent scheduling
 
 ---
 
+## FP8 KV Cache on Jetson Orin
+
+FP8 KV cache is supported on Jetson Orin (SM87). Orin has no FP8 arithmetic, so the cache is stored as E4M3 bytes and
+attention runs in FP16. Context attention dequantizes the cache to FP16 before the FMHA kernel. The XQA decode kernel
+converts each E4M3 element to FP16 through a 256-entry table in shared memory, which returns the same bits as the
+`cuda_fp8.h` conversion. The table is used on SM80, SM86 and SM87; SM89 and newer use the PTX conversion instruction.
+
+The option is opt-in and FP16 KV cache remains the default:
+
+1. Use a checkpoint with LLM KV-cache scales (`k_proj.k_scale` and `v_proj.v_scale` tensors), for example from
+   `trtedge quantize llm ... --kv-cache-quantization fp8`. The exporter enables FP8 KV cache when these tensors are
+   present, for INT4 AWQ checkpoints as for the other ModelOpt formats.
+2. Export with `--target-sm 87`.
+3. Build the base and draft engines as usual; there is no FP8 KV build flag. The XQA kernels are compiled into the
+   engine at build time, so engines built before the table conversion keep the slower software conversion until they
+   are rebuilt.
+
+Measured on Jetson AGX Orin 64 GB (MAXN, JetPack 7.2.2, TensorRT 10.16), Gemma 4 E4B with INT4 (group 32) weights,
+Gemma 4 MTP speculative decoding (5 draft steps, top-k 2, 12 verify rows), batch 1, 12,288-token input limit and
+24,576-token KV cache capacity, about 6.4k tokens of context. Medians over three server runs per KV type:
+
+| Metric | FP16 KV | FP8 KV |
+|---|---|---|
+| GPU memory of the server process (nvmap) | 7,490 MiB | 6,818 MiB (-672 MiB) |
+| Speculative decoding round | 31.2 ms | 32.8 ms (+5.0%) |
+| Base verify step | 25.9 ms | 27.4 ms (+6.0%) |
+| Draft steps | 4.6 ms | 4.5 ms |
+| Cold prefill, 6,167 tokens | 1.91 s | 1.91 s |
+| Time to first token, cached 6.1k-token prefix | 70 ms | 74 ms |
+
+The memory saving follows the KV cache capacity: two slots of 12,288 tokens each (batch 2, the same 24,576 tokens in
+total) also saved 672 MiB.
+
+Decode speed also depends on how many draft tokens are accepted per round, which changes with the reply. On the
+requests measured here it was within a few percent of FP16 KV in either direction. With the earlier software
+conversion, FP8 KV decoded long answers at about half the FP16 KV speed on the same board.
+
+Accuracy is model-specific (see the warning below). With FP8 KV cache, greedy replies can differ from FP16 KV replies,
+and a reply whose prefix was served from the context cache can differ from the same request prefilled cold.
+
+---
+
 ## Warning
 
 **Model-Specific Accuracy Issues**: Not all models work well with FP8 KV cache. Some models may experience accuracy loss due to model-specific characteristics.
@@ -176,4 +218,4 @@ Benchmarks were collected on Thor (SM110): causal masking, persistent scheduling
 - **Automatic Detection**: Engine build automatically detects FP8 KV cache from ONNX model configuration — no special build flags needed.
 - **Compatibility**: Works with the supported LLM and EAGLE flows, but accuracy should be validated per checkpoint.
 - **Memory Benefits**: Most beneficial for long-context models and high batch sizes where KV cache memory dominates.
-- **Platform Requirements**: Requires CUDA 11.8+ for FP8 storage support (`cuda_fp8.h`). FP8 KV cache is supported on SM80 and newer supported platforms. For ONNX export targeting Ampere, including Jetson Orin, pass `--target-sm 80`, `86`, or `87` as appropriate: TensorRT bindings then carry the E4M3 bytes as INT8 storage. Edge-LLM converts them to FP16 in software and executes attention in FP16, without FP8 compute. Other targets retain FP8 bindings.
+- **Platform Requirements**: Requires CUDA 11.8+ for FP8 storage support (`cuda_fp8.h`). FP8 KV cache is supported on SM80 and newer supported platforms. For ONNX export targeting Ampere, including Jetson Orin, pass `--target-sm 80`, `86`, or `87` as appropriate: TensorRT bindings then carry the E4M3 bytes as INT8 storage. Edge-LLM converts them to FP16 and executes attention in FP16, without FP8 compute (see [FP8 KV Cache on Jetson Orin](#fp8-kv-cache-on-jetson-orin)). Other targets retain FP8 bindings.
