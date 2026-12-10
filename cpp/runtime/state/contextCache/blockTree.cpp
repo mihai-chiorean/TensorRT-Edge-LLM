@@ -196,8 +196,13 @@ std::vector<PageId> BlockTree::insertPath(std::vector<BlockHash> const& hashes, 
 
 int32_t BlockTree::evictableLeafCount(std::vector<PageId> const& excludePages) const
 {
+    return static_cast<int32_t>(evictableLeaves(excludePages).size());
+}
+
+std::vector<PageId> BlockTree::evictableLeaves(std::vector<PageId> const& excludePages) const
+{
     std::unordered_set<PageId> excluded(excludePages.begin(), excludePages.end());
-    int32_t count = 0;
+    std::vector<PageId> leaves;
 
     for (auto const& hash : mLru)
     {
@@ -218,9 +223,9 @@ int32_t BlockTree::evictableLeafCount(std::vector<PageId> const& excludePages) c
         {
             continue;
         }
-        ++count;
+        leaves.push_back(nodeIt->second.page);
     }
-    return count;
+    return leaves;
 }
 
 std::vector<PageId> BlockTree::evictLeaves(int32_t count, std::vector<PageId> const& excludePages)
