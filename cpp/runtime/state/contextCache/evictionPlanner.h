@@ -47,6 +47,8 @@ struct TreeEvictionPlan
 //! non-base resources are reclaimed by walking records from LRU to MRU, simulating each cache-reference release, and
 //! counting a resource as reclaimed only when its simulated cache count and real active count both reach zero. This
 //! preserves shared ancestors and returns the shortest victim prefix that satisfies the complete multi-pool demand.
+//! A shed leaf is counted once, as a tree page; the records that owned it are dissolved by the commit, so their other
+//! releases are counted before any victim is chosen and they are not listed in recordVictims.
 class EvictionPlanner
 {
 public:

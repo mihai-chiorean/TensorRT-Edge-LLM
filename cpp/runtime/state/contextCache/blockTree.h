@@ -99,6 +99,10 @@ public:
     //! Count leaves eligible for eviction: not in excludePages and activeRefCount == 0.
     int32_t evictableLeafCount(std::vector<PageId> const& excludePages) const;
 
+    //! Pages of the leaves counted by evictableLeafCount(), least recently used first. evictLeaves(count, excludePages)
+    //! frees exactly the first `count` of them: a parent that becomes a leaf during eviction queues behind them.
+    std::vector<PageId> evictableLeaves(std::vector<PageId> const& excludePages) const;
+
     //! Evict up to `count` leaf nodes, skipping excluded or active-pinned pages. Returns freed pages.
     std::vector<PageId> evictLeaves(int32_t count, std::vector<PageId> const& excludePages);
 

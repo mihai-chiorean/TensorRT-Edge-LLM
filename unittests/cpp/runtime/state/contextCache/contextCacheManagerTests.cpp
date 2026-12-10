@@ -1383,6 +1383,38 @@ TEST(ContextCacheManagerTests, MixedHeatPathShedsOnlyColdLeaves)
     expectOnlyBaseState(manager, {0, 0, 0, 0}, {1, 1, 1, 0}, 1);
 }
 
+TEST(ContextCacheManagerTests, PressureEvictionReclaimsPrefixRecordBehindShedLeaf)
+{
+    // Records [A] and [A,B] share page A. A later walk that stops at A makes the prefix record the more recent of
+    // the two, so shedding leaf B alone leaves page A cached while the request needs the whole pool.
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 3);
+    PublishedRecord const prefix = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_EQ(prefix.status, PublishStatus::kPublished);
+
+    AcquireResult extensionResult = manager.acquireVanilla({kHASH_A}, 2 * kPAGE_SIZE);
+    CacheRequestLease extensionLease = takeLease(extensionResult);
+    ASSERT_EQ(extensionLease.basePages(), std::vector<PageId>({0, 1}));
+    ASSERT_EQ(manager.publish(extensionLease, PublishRequest{{kHASH_A, kHASH_B}, 2 * kPAGE_SIZE}).status,
+        PublishStatus::kPublished);
+    RecordId const extension = manager.records().lruToMru().back();
+    extensionLease.release();
+
+    AcquireResult walkResult = manager.acquireVanilla({kHASH_A, kHASH_C}, 2 * kPAGE_SIZE);
+    ASSERT_EQ(walkResult.plan.basePageBindings, std::vector<PageId>{0});
+    takeLease(walkResult).release();
+    ASSERT_EQ(manager.records().lruToMru(), std::vector<RecordId>({extension, prefix.id}));
+    expectOnlyBaseState(manager, {0, 0, 0}, {1, 1, 0}, 1);
+
+    AcquireResult coldResult = manager.acquireVanilla({}, 3 * kPAGE_SIZE);
+
+    ASSERT_EQ(coldResult.status, AcquireStatus::kAcquired);
+    CacheRequestLease coldLease = takeLease(coldResult);
+    EXPECT_EQ(coldLease.basePages().size(), 3U);
+    EXPECT_EQ(manager.records().size(), 0U);
+    EXPECT_EQ(manager.baseIndex().size(), 0U);
+    expectOnlyBaseState(manager, {1, 1, 1}, {0, 0, 0}, 0);
+}
+
 TEST(ContextCacheManagerTests, ExactDuplicatePublicationMovesExistingRecordToMru)
 {
     ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 3);

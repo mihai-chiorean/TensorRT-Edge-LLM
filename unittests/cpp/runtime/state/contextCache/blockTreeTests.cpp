@@ -435,6 +435,21 @@ TEST_F(BlockTreeTest, EvictableLeafCountEmptyTree)
     EXPECT_EQ(tree.evictableLeafCount({}), 0);
 }
 
+TEST_F(BlockTreeTest, EvictableLeavesListsThePagesEvictLeavesFrees)
+{
+    tree.insertPath({kHASH_A, kHASH_B}, {10, 20});
+    tree.insertPath({kHASH_A, kHASH_C}, {10, 30});
+    tree.addCacheRef(20);
+    tree.addCacheRef(30);
+    tree.lookupPrefix({kHASH_A, kHASH_B});
+
+    std::vector<PageId> const leaves = tree.evictableLeaves({});
+    EXPECT_EQ(leaves, std::vector<PageId>({30, 20}));
+    // Shedding both leaves makes A a leaf, which is not part of the listed set.
+    EXPECT_EQ(tree.evictLeaves(2, {}), leaves);
+    EXPECT_EQ(tree.size(), 1U);
+}
+
 // --- evictLeaves respects activeRef ---
 
 TEST_F(BlockTreeTest, EvictLeavesSkipsActivePinnedPages)

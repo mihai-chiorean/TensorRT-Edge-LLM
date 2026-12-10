@@ -26,6 +26,8 @@
 #include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace trt_edgellm
 {
@@ -45,59 +47,52 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
 {
     ELLM_CHECK(demand.isNonNegative(), "Context cache eviction demand must be non-negative");
 
-    // Base pages: try tree-leaf eviction first, then fall back to record eviction for any shortfall.
-    int32_t const baseFree = pools.freeCount(ResourceType::kBaseKvPage);
-    int32_t const baseDeficit = std::max(0, demand.baseKvPages - baseFree);
-    int32_t const evictableFromTree = (baseDeficit > 0) ? tree.evictableLeafCount(excludePages) : 0;
-    int32_t const basePagesToEvictFromTree = std::min(baseDeficit, evictableFromTree);
-    int32_t const remainingBaseDeficit = baseDeficit - basePagesToEvictFromTree;
-
-    // Non-base + remaining base demand that must come from record eviction.
-    ResourceDemand recordDemand{remainingBaseDeficit, demand.draftKvPages, demand.recurrentSnapshotSlots,
-        demand.partialKvSnapshotSlots, demand.swaKvPages};
+    int32_t const baseDeficit = std::max(0, demand.baseKvPages - pools.freeCount(ResourceType::kBaseKvPage));
+    std::vector<PageId> shedLeaves;
+    if (baseDeficit > 0)
+    {
+        shedLeaves = tree.evictableLeaves(excludePages);
+        if (shedLeaves.size() > static_cast<size_t>(baseDeficit))
+        {
+            shedLeaves.resize(static_cast<size_t>(baseDeficit));
+        }
+    }
+    std::unordered_set<PageId> const shedPages(shedLeaves.begin(), shedLeaves.end());
 
     TreeEvictionPlan result;
-    result.basePagesToEvict = basePagesToEvictFromTree;
+    result.basePagesToEvict = static_cast<int32_t>(shedLeaves.size());
 
-    // Check if record eviction is needed at all.
-    bool const recordEvictionNeeded = recordDemand.baseKvPages > 0 || recordDemand.draftKvPages > 0
-        || recordDemand.recurrentSnapshotSlots > 0 || recordDemand.partialKvSnapshotSlots > 0
-        || recordDemand.swaKvPages > 0;
-
-    if (!recordEvictionNeeded)
+    auto const satisfied = [&]() {
+        for (ResourceType const type : kRESOURCE_TYPES)
+        {
+            int64_t available
+                = static_cast<int64_t>(pools.freeCount(type)) + static_cast<int64_t>(result.nonBaseReclaimed.get(type));
+            if (type == ResourceType::kBaseKvPage)
+            {
+                available += static_cast<int64_t>(result.basePagesToEvict);
+            }
+            if (available < static_cast<int64_t>(demand.get(type)))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (satisfied())
     {
-        // Tree leaves (if any) plus free pool pages satisfy all demand.
         result.feasible = true;
         return result;
     }
 
-    // Check if free pools already cover the record demand.
-    if (pools.freeCount(ResourceType::kBaseKvPage) + basePagesToEvictFromTree >= demand.baseKvPages
-        && pools.freeCount(ResourceType::kDraftKvPage) >= recordDemand.draftKvPages
-        && pools.freeCount(ResourceType::kRecurrentSnapshot) >= recordDemand.recurrentSnapshotSlots
-        && pools.freeCount(ResourceType::kPartialKvSnapshot) >= recordDemand.partialKvSnapshotSlots
-        && pools.freeCount(ResourceType::kSwaKvPage) >= recordDemand.swaKvPages && remainingBaseDeficit <= 0)
-    {
-        result.feasible = true;
-        return result;
-    }
-
-    // Walk records LRU→MRU, simulate releases of ALL resource types for the remaining demand.
     std::unordered_map<ResourceId, int32_t> simulatedCacheRefs;
-    std::vector<RecordId> evictionOrder = records.lruToMru();
-    if (mruRecord.has_value())
-    {
-        auto const hit = std::find(evictionOrder.begin(), evictionOrder.end(), *mruRecord);
-        ELLM_CHECK(hit != evictionOrder.end(), "Context cache MRU override record does not exist");
-        evictionOrder.erase(hit);
-        evictionOrder.push_back(*mruRecord);
-    }
-
-    for (RecordId const recordId : evictionOrder)
-    {
-        result.recordVictims.push_back(recordId);
+    auto const releaseRecord = [&](RecordId recordId) {
         for (ResourceId const& resource : records.get(recordId).resources())
         {
+            // A shed leaf is already counted in basePagesToEvict and leaves the tree before any record is evicted.
+            if (resource.type == ResourceType::kBaseKvPage && shedPages.count(resource.index) > 0)
+            {
+                continue;
+            }
             auto simulatedRef = simulatedCacheRefs.find(resource);
             if (simulatedRef == simulatedCacheRefs.end())
             {
@@ -117,23 +112,51 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
                 ++result.nonBaseReclaimed.get(resource.type);
             }
         }
+    };
 
-        // Check if the remaining demand (after tree-leaf eviction) is satisfied by record eviction.
-        // Use recordDemand (which already subtracted basePagesToEvictFromTree) to avoid double-counting.
-        bool satisfied = true;
-        for (ResourceType const type : kRESOURCE_TYPES)
+    std::vector<RecordId> evictionOrder = records.lruToMru();
+    if (mruRecord.has_value())
+    {
+        auto const hit = std::find(evictionOrder.begin(), evictionOrder.end(), *mruRecord);
+        ELLM_CHECK(hit != evictionOrder.end(), "Context cache MRU override record does not exist");
+        evictionOrder.erase(hit);
+        evictionOrder.push_back(*mruRecord);
+    }
+
+    // The commit dissolves every record that owned a shed leaf, apart from mruRecord, whatever its recency. Their
+    // releases are certain, so they count before any further record is chosen as a victim.
+    std::unordered_set<RecordId> dissolvedRecords;
+    if (!shedPages.empty())
+    {
+        for (RecordId const recordId : evictionOrder)
         {
-            int64_t const available
-                = static_cast<int64_t>(pools.freeCount(type)) + static_cast<int64_t>(result.nonBaseReclaimed.get(type));
-            int64_t const required = (type == ResourceType::kBaseKvPage) ? static_cast<int64_t>(recordDemand.get(type))
-                                                                         : static_cast<int64_t>(demand.get(type));
-            if (available < required)
+            if (mruRecord.has_value() && recordId == *mruRecord)
             {
-                satisfied = false;
-                break;
+                continue;
+            }
+            std::vector<PageId> const& path = records.get(recordId).basePagePath;
+            if (std::any_of(path.begin(), path.end(), [&](PageId page) { return shedPages.count(page) > 0; }))
+            {
+                dissolvedRecords.insert(recordId);
+                releaseRecord(recordId);
             }
         }
-        if (satisfied)
+        if (satisfied())
+        {
+            result.feasible = true;
+            return result;
+        }
+    }
+
+    for (RecordId const recordId : evictionOrder)
+    {
+        if (dissolvedRecords.count(recordId) > 0)
+        {
+            continue;
+        }
+        result.recordVictims.push_back(recordId);
+        releaseRecord(recordId);
+        if (satisfied())
         {
             result.feasible = true;
             return result;
