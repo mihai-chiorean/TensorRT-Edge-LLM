@@ -919,7 +919,7 @@ AcquireResult ContextCacheManager::acquire(ReusePlan plan)
     std::vector<ResourceId> allocated(resourceDemandCount(plan.demand));
     // Every host allocation has completed. A feasible plan makes the remaining eviction/allocation sequence a
     // deterministic metadata commit; allocateInto() performs no dynamic allocation.
-    applyTreeEviction(eviction, excludePages, protectedRecord);
+    applyTreeEviction(eviction, protectedRecord);
     ELLM_CHECK(
         mPools.allocateInto(plan.demand, allocated), "Context cache allocation failed after a feasible eviction plan");
     for (ResourceId const& resource : allocated)
@@ -1118,7 +1118,7 @@ bool ContextCacheManager::growPages(CacheRequestLease& lease, ResourceDemand con
     lease.mSpecPages.reserve(lease.mSpecPages.size() + static_cast<size_t>(demand.draftKvPages));
     std::vector<ResourceId> allocated(growth);
 
-    applyTreeEviction(eviction, excludePages);
+    applyTreeEviction(eviction);
     ELLM_CHECK(mPools.allocateInto(demand, allocated),
         "Context cache growth allocation failed after a feasible eviction plan");
     for (ResourceId const& resource : allocated)
@@ -1672,24 +1672,17 @@ void ContextCacheManager::evictRecord(RecordId id)
     }
 }
 
-void ContextCacheManager::applyTreeEviction(
-    TreeEvictionPlan const& plan, std::vector<PageId> const& excludePages, std::optional<RecordId> protectedRecord)
+void ContextCacheManager::applyTreeEviction(TreeEvictionPlan const& plan, std::optional<RecordId> protectedRecord)
 {
-    // Track pages explicitly freed by tree-leaf eviction so the dissolution loop can skip them without relying on
-    // defensive no-op behavior from cacheRefCount/erasePage on already-removed pages.
-    std::vector<PageId> treeFreedPages;
-    if (plan.basePagesToEvict > 0)
+    for (PageId const page : plan.shedLeaves)
     {
-        treeFreedPages = mBaseIndex.evictLeaves(plan.basePagesToEvict, excludePages);
-        for (PageId const page : treeFreedPages)
-        {
-            // evictLeaves only returns tree-owned leaves, so each freed page holds exactly the derived pool
-            // reservation. Release it unconditionally — the pool's underflow check turns any ledger
-            // divergence into a hard failure instead of a silently skipped release.
-            mPools.releaseCacheRef(ResourceId{ResourceType::kBaseKvPage, page});
-        }
-        mMetrics.reclaimedBaseKvPages += static_cast<uint64_t>(treeFreedPages.size());
+        // The planner lists only tree-owned leaves, so each one holds exactly the derived pool reservation.
+        // Release it unconditionally — the pool's underflow check turns any ledger divergence into a hard
+        // failure instead of a silently skipped release.
+        mBaseIndex.erasePage(page);
+        mPools.releaseCacheRef(ResourceId{ResourceType::kBaseKvPage, page});
     }
+    mMetrics.reclaimedBaseKvPages += static_cast<uint64_t>(plan.shedLeaves.size());
     for (RecordId const id : plan.recordVictims)
     {
         evictRecord(id);
@@ -1698,7 +1691,7 @@ void ContextCacheManager::applyTreeEviction(
     // Dissolve records that reference any base page whose tree ownership dropped to 0 (page was freed by
     // tree-leaf eviction or record eviction above). Records sharing only a prefix with the active lease are
     // NOT dissolved — they may extend further and remain useful for future requests.
-    std::unordered_set<PageId> freedPageSet(treeFreedPages.begin(), treeFreedPages.end());
+    std::unordered_set<PageId> freedPageSet(plan.shedLeaves.begin(), plan.shedLeaves.end());
     std::vector<RecordId> dissolvedRecords;
     for (RecordId const id : mRecords.lruToMru())
     {

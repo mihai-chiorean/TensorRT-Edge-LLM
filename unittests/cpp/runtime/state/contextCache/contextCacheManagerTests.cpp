@@ -1415,6 +1415,54 @@ TEST(ContextCacheManagerTests, PressureEvictionReclaimsPrefixRecordBehindShedLea
     expectOnlyBaseState(manager, {1, 1, 1}, {0, 0, 0}, 0);
 }
 
+TEST(ContextCacheManagerTests, PressureEvictionStopsSheddingOnceDissolvedRecordsCoverTheDemand)
+{
+    // Two unrelated records fill five of six pages. Shedding the older record's leaf dissolves that record and
+    // frees its three pages, which covers a three-page request without touching the newer record.
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{6, 0, 0, 0}, 4);
+    PublishedRecord const older = publishPrivateRecord(manager, {kHASH_A, kHASH_B, kHASH_C});
+    PublishedRecord const newer = publishPrivateRecord(manager, {kHASH_D, kHASH_E});
+    ASSERT_EQ(manager.records().lruToMru(), std::vector<RecordId>({older.id, newer.id}));
+    ASSERT_EQ(manager.pools().freeCount(ResourceType::kBaseKvPage), 1);
+
+    AcquireResult result = manager.acquireVanilla({}, 3 * kPAGE_SIZE);
+
+    ASSERT_EQ(result.status, AcquireStatus::kAcquired);
+    CacheRequestLease lease = takeLease(result);
+    EXPECT_EQ(lease.basePages().size(), 3U);
+    EXPECT_EQ(manager.records().lruToMru(), std::vector<RecordId>{newer.id});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_D), std::optional<PageId>{newer.producerPages[0]});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_E), std::optional<PageId>{newer.producerPages[1]});
+    EXPECT_FALSE(manager.baseIndex().lookup(kHASH_A).has_value());
+    EXPECT_EQ(manager.pools().freeCount(ResourceType::kBaseKvPage), 1);
+}
+
+TEST(ContextCacheManagerTests, PressureEvictionTakesOlderSharedPathBeforeNewerLeafRecord)
+{
+    // The older records [A,B] and [A,B,C] hold three pages but only one leaf; the newer record [D,E] is a leaf
+    // record. A three-page request is covered by the older pair, so the newer record stays cached.
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{5, 0, 0, 0}, 4);
+    PublishedRecord const olderPrefix = publishPrivateRecord(manager, {kHASH_A, kHASH_B});
+    AcquireResult extensionResult = manager.acquireVanilla({kHASH_A, kHASH_B}, 3 * kPAGE_SIZE);
+    CacheRequestLease extensionLease = takeLease(extensionResult);
+    ASSERT_EQ(manager.publish(extensionLease, PublishRequest{{kHASH_A, kHASH_B, kHASH_C}, 3 * kPAGE_SIZE}).status,
+        PublishStatus::kPublished);
+    RecordId const olderExtension = manager.records().lruToMru().back();
+    extensionLease.release();
+    PublishedRecord const newer = publishPrivateRecord(manager, {kHASH_D, kHASH_E});
+    ASSERT_EQ(manager.records().lruToMru(), std::vector<RecordId>({olderPrefix.id, olderExtension, newer.id}));
+    ASSERT_EQ(manager.pools().freeCount(ResourceType::kBaseKvPage), 0);
+
+    AcquireResult result = manager.acquireVanilla({}, 3 * kPAGE_SIZE);
+
+    ASSERT_EQ(result.status, AcquireStatus::kAcquired);
+    CacheRequestLease lease = takeLease(result);
+    EXPECT_EQ(manager.records().lruToMru(), std::vector<RecordId>{newer.id});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_E), std::optional<PageId>{newer.producerPages[1]});
+    EXPECT_FALSE(manager.baseIndex().lookup(kHASH_A).has_value());
+    EXPECT_EQ(manager.pools().freeCount(ResourceType::kBaseKvPage), 0);
+}
+
 TEST(ContextCacheManagerTests, PressureEvictionKeepsLeafPublishedByRunningLease)
 {
     ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{2, 0, 0, 0}, 2);
@@ -1842,6 +1890,31 @@ TEST(ContextCacheManagerTests, SpecGrowthIsAtomicAcrossBaseAndDraftPools)
     CacheRequestLease vanillaLease = acquirePrivatePages(vanillaManager, 1);
     EXPECT_THROW((void) vanillaManager.growSpecPages(vanillaLease, 0, 0), std::runtime_error);
     EXPECT_THROW((void) manager.growBasePages(lease, 0), std::runtime_error);
+}
+
+TEST(ContextCacheManagerTests, SpecHitRecordIsDissolvedWhenPressureTakesItsReplayPage)
+{
+    // The hit binds only page A of record [A,B]; page B is replayed. Two new base pages are needed and one is free,
+    // so B has to go, and the record that ends on it cannot stay behind without it.
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 4, 0, 0}, 4, eagleSpecReuseContract());
+    PublishedSpecRecord const first = publishPrivateSpecRecord(manager, {kHASH_A, kHASH_B});
+
+    AcquireResult result = manager.acquireSpec({kHASH_A, kHASH_B, kHASH_C}, 3 * kPAGE_SIZE);
+    ASSERT_EQ(result.plan.specRecord, std::optional<RecordId>{first.id});
+    ASSERT_EQ(result.plan.basePageBindings.size(), 1U);
+    ASSERT_EQ(result.status, AcquireStatus::kAcquired);
+    CacheRequestLease lease = takeLease(result);
+    EXPECT_FALSE(manager.records().contains(first.id));
+    EXPECT_FALSE(manager.baseIndex().lookup(kHASH_B).has_value());
+
+    ASSERT_EQ(manager.publish(lease, PublishRequest{{kHASH_A, kHASH_B, kHASH_C}, 3 * kPAGE_SIZE}).status,
+        PublishStatus::kPublished);
+    lease.release();
+    ASSERT_EQ(manager.records().size(), 1U);
+
+    AcquireResult coldResult = manager.acquireSpec({}, 3 * kPAGE_SIZE);
+    ASSERT_EQ(coldResult.status, AcquireStatus::kAcquired);
+    EXPECT_EQ(manager.records().size(), 0U);
 }
 
 TEST(ContextCacheManagerTests, SpecHitIsTreatedAsMruDuringPressureEviction)

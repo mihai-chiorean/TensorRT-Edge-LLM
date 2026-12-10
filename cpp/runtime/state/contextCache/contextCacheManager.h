@@ -256,8 +256,7 @@ private:
     bool growPages(CacheRequestLease& lease, ResourceDemand const& demand);
     PublishResult commitPreparedPublication(PreparedPublication publication);
     void evictRecord(RecordId id);
-    void applyTreeEviction(TreeEvictionPlan const& plan, std::vector<PageId> const& excludePages,
-        std::optional<RecordId> protectedRecord = std::nullopt);
+    void applyTreeEviction(TreeEvictionPlan const& plan, std::optional<RecordId> protectedRecord = std::nullopt);
     void releaseLeaseResource(CacheRequestLease& lease, ResourceId resource);
 
     int32_t mPageSize{};
