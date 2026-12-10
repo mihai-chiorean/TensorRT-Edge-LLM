@@ -36,19 +36,19 @@ class ResourcePools;
 struct TreeEvictionPlan
 {
     bool feasible{};
-    int32_t basePagesToEvict{};
+    //! Tree leaves to remove, in eviction order. The commit dissolves the records that end on them.
+    std::vector<PageId> shedLeaves;
     std::vector<RecordId> recordVictims;
     ResourceDemand nonBaseReclaimed;
 };
 
 //! Simulates eviction across all typed resource pools without mutating them.
 //!
-//! Planning is read-only. Base pages are reclaimed individually from tree leaves first; any residual demand and all
-//! non-base resources are reclaimed by walking records from LRU to MRU, simulating each cache-reference release, and
-//! counting a resource as reclaimed only when its simulated cache count and real active count both reach zero. This
-//! preserves shared ancestors and returns the shortest victim prefix that satisfies the complete multi-pool demand.
-//! A shed leaf is counted once, as a tree page; the records that owned it are dissolved by the commit, so their other
-//! releases are counted before any victim is chosen and they are not listed in recordVictims.
+//! Planning is read-only. Records are walked from LRU to MRU, simulating each cache-reference release and counting a
+//! resource as reclaimed only when its simulated cache count and real active count both reach zero. While base pages
+//! are short, a walked record that ends on an evictable tree leaf sheds that leaf, counted once as a tree page, and
+//! the commit dissolves the record; every other walked record is listed in recordVictims. This preserves shared
+//! ancestors and returns the shortest prefix of the recency order that satisfies the complete multi-pool demand.
 class EvictionPlanner
 {
 public:

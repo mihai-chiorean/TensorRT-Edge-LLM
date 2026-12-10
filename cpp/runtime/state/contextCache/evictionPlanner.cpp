@@ -47,36 +47,20 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
 {
     ELLM_CHECK(demand.isNonNegative(), "Context cache eviction demand must be non-negative");
 
-    int32_t const baseDeficit = std::max(0, demand.baseKvPages - pools.freeCount(ResourceType::kBaseKvPage));
-    std::vector<PageId> shedLeaves;
-    if (baseDeficit > 0)
-    {
-        shedLeaves = tree.evictableLeaves(excludePages);
-        if (shedLeaves.size() > static_cast<size_t>(baseDeficit))
-        {
-            shedLeaves.resize(static_cast<size_t>(baseDeficit));
-        }
-    }
-    std::unordered_set<PageId> const shedPages(shedLeaves.begin(), shedLeaves.end());
-
     TreeEvictionPlan result;
-    result.basePagesToEvict = static_cast<int32_t>(shedLeaves.size());
-
-    auto const satisfied = [&]() {
-        for (ResourceType const type : kRESOURCE_TYPES)
+    std::unordered_set<PageId> shedPages;
+    auto const available = [&](ResourceType type) {
+        int64_t count
+            = static_cast<int64_t>(pools.freeCount(type)) + static_cast<int64_t>(result.nonBaseReclaimed.get(type));
+        if (type == ResourceType::kBaseKvPage)
         {
-            int64_t available
-                = static_cast<int64_t>(pools.freeCount(type)) + static_cast<int64_t>(result.nonBaseReclaimed.get(type));
-            if (type == ResourceType::kBaseKvPage)
-            {
-                available += static_cast<int64_t>(result.basePagesToEvict);
-            }
-            if (available < static_cast<int64_t>(demand.get(type)))
-            {
-                return false;
-            }
+            count += static_cast<int64_t>(result.shedLeaves.size());
         }
-        return true;
+        return count;
+    };
+    auto const satisfied = [&]() {
+        return std::all_of(kRESOURCE_TYPES.begin(), kRESOURCE_TYPES.end(),
+            [&](ResourceType type) { return available(type) >= static_cast<int64_t>(demand.get(type)); });
     };
     if (satisfied())
     {
@@ -88,7 +72,7 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
     auto const releaseRecord = [&](RecordId recordId) {
         for (ResourceId const& resource : records.get(recordId).resources())
         {
-            // A shed leaf is already counted in basePagesToEvict and leaves the tree before any record is evicted.
+            // A shed leaf is counted as a tree page and leaves the tree before any record is evicted.
             if (resource.type == ResourceType::kBaseKvPage && shedPages.count(resource.index) > 0)
             {
                 continue;
@@ -123,38 +107,27 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
         evictionOrder.push_back(*mruRecord);
     }
 
-    // The commit dissolves every record that owned a shed leaf, apart from mruRecord, whatever its recency. Their
-    // releases are certain, so they count before any further record is chosen as a victim.
-    std::unordered_set<RecordId> dissolvedRecords;
-    if (!shedPages.empty())
-    {
-        for (RecordId const recordId : evictionOrder)
-        {
-            if (mruRecord.has_value() && recordId == *mruRecord)
-            {
-                continue;
-            }
-            std::vector<PageId> const& path = records.get(recordId).basePagePath;
-            if (std::any_of(path.begin(), path.end(), [&](PageId page) { return shedPages.count(page) > 0; }))
-            {
-                dissolvedRecords.insert(recordId);
-                releaseRecord(recordId);
-            }
-        }
-        if (satisfied())
-        {
-            result.feasible = true;
-            return result;
-        }
-    }
+    auto const baseShort
+        = [&]() { return available(ResourceType::kBaseKvPage) < static_cast<int64_t>(demand.baseKvPages); };
+    std::vector<PageId> const leaves = baseShort() ? tree.evictableLeaves(excludePages) : std::vector<PageId>{};
+    std::unordered_set<PageId> const evictableLeaves(leaves.begin(), leaves.end());
 
+    // One walk in record recency order. While base pages are short, a record that ends on an evictable leaf gives
+    // up that leaf as a tree page and the commit dissolves the record; any other record is a victim.
     for (RecordId const recordId : evictionOrder)
     {
-        if (dissolvedRecords.count(recordId) > 0)
+        std::vector<PageId> const& path = records.get(recordId).basePagePath;
+        bool const protectedHit = mruRecord.has_value() && recordId == *mruRecord;
+        if (!protectedHit && !path.empty() && baseShort() && evictableLeaves.count(path.back()) > 0
+            && simulatedCacheRefs.count(ResourceId{ResourceType::kBaseKvPage, path.back()}) == 0)
         {
-            continue;
+            result.shedLeaves.push_back(path.back());
+            shedPages.insert(path.back());
         }
-        result.recordVictims.push_back(recordId);
+        else
+        {
+            result.recordVictims.push_back(recordId);
+        }
         releaseRecord(recordId);
         if (satisfied())
         {

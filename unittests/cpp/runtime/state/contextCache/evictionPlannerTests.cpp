@@ -98,7 +98,7 @@ TEST(ContextCacheEvictionPlannerTests, TreePlanSatisfiesBaseDemandFromLeaves)
     TreeEvictionPlan const plan = EvictionPlanner::planWithTree(ResourceDemand{2, 0, 0, 0}, pools, tree, records, {});
 
     EXPECT_TRUE(plan.feasible);
-    EXPECT_EQ(plan.basePagesToEvict, 2);
+    EXPECT_EQ(plan.shedLeaves.size(), 2U);
     EXPECT_TRUE(plan.recordVictims.empty());
 }
 
@@ -122,7 +122,7 @@ TEST(ContextCacheEvictionPlannerTests, TreePlanFeasibleWithFreePages)
     TreeEvictionPlan const plan = EvictionPlanner::planWithTree(ResourceDemand{2, 0, 0, 0}, pools, tree, records, {});
 
     EXPECT_TRUE(plan.feasible);
-    EXPECT_EQ(plan.basePagesToEvict, 0);
+    EXPECT_EQ(plan.shedLeaves.size(), 0U);
     EXPECT_TRUE(plan.recordVictims.empty());
 }
 
@@ -158,7 +158,7 @@ TEST(ContextCacheEvictionPlannerTests, TreePlanFallsBackToRecordsForNonBase)
     TreeEvictionPlan const plan = EvictionPlanner::planWithTree(ResourceDemand{0, 1, 0, 0}, pools, tree, records, {});
 
     EXPECT_TRUE(plan.feasible);
-    EXPECT_EQ(plan.basePagesToEvict, 0);
+    EXPECT_EQ(plan.shedLeaves.size(), 0U);
     ASSERT_EQ(plan.recordVictims.size(), 1U);
     EXPECT_EQ(plan.recordVictims[0], inserted.id);
 }
