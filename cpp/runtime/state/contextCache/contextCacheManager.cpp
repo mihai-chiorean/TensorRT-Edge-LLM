@@ -457,6 +457,22 @@ void acquireBaseOwnership(ResourcePools& pools, BlockTree& tree, PageId page)
     }
 }
 
+//! Base pages held by any lease. A page published by a lease that is still running carries a pool reference but no
+//! tree pin, so leaf shedding takes its pins from the pool, which decides whether a page returns to the free list.
+std::vector<PageId> leasedBasePages(ResourcePools const& pools)
+{
+    std::vector<PageId> pages;
+    int32_t const capacity = pools.capacity(ResourceType::kBaseKvPage);
+    for (PageId page = 0; page < capacity; ++page)
+    {
+        if (pools.activeRefCount(ResourceId{ResourceType::kBaseKvPage, page}) > 0)
+        {
+            pages.push_back(page);
+        }
+    }
+    return pages;
+}
+
 //! Drop one record's ownership of a base page. Returns true when the last owner released, in which case the
 //! pool reservation has been cleared; the caller decides whether the now-ownerless tree node is also erased.
 bool releaseBaseOwnership(ResourcePools& pools, BlockTree& tree, PageId page)
@@ -892,7 +908,7 @@ AcquireResult ContextCacheManager::acquire(ReusePlan plan)
     {
         protectedRecord = plan.swaRecord;
     }
-    std::vector<PageId> excludePages(plan.basePageBindings.begin(), plan.basePageBindings.end());
+    std::vector<PageId> const excludePages = leasedBasePages(mPools);
     TreeEvictionPlan const eviction
         = EvictionPlanner::planWithTree(plan.demand, mPools, mBaseIndex, mRecords, excludePages, protectedRecord);
     if (!eviction.feasible)
@@ -1089,7 +1105,7 @@ bool ContextCacheManager::growPages(CacheRequestLease& lease, ResourceDemand con
     {
         return true;
     }
-    std::vector<PageId> excludePages(lease.mBasePages.begin(), lease.mBasePages.end());
+    std::vector<PageId> const excludePages = leasedBasePages(mPools);
     TreeEvictionPlan const eviction = EvictionPlanner::planWithTree(demand, mPools, mBaseIndex, mRecords, excludePages);
     if (!eviction.feasible)
     {

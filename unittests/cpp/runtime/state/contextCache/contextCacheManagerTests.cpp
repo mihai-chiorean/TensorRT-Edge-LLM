@@ -1415,6 +1415,29 @@ TEST(ContextCacheManagerTests, PressureEvictionReclaimsPrefixRecordBehindShedLea
     expectOnlyBaseState(manager, {1, 1, 1}, {0, 0, 0}, 0);
 }
 
+TEST(ContextCacheManagerTests, PressureEvictionKeepsLeafPublishedByRunningLease)
+{
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{2, 0, 0, 0}, 2);
+    CacheRequestLease producer = acquirePrivatePages(manager, 1);
+    ASSERT_EQ(manager.publish(producer, PublishRequest{{kHASH_A}, kPAGE_SIZE}).status, PublishStatus::kPublished);
+    RecordId const published = manager.records().lruToMru().back();
+    expectOnlyBaseState(manager, {1, 0}, {1, 0}, 1);
+
+    // The published page is an unpinned tree leaf, but shedding it frees nothing while its producer runs.
+    AcquireResult const blocked = manager.acquireVanilla({}, 2 * kPAGE_SIZE);
+
+    EXPECT_FALSE(blocked.lease.has_value());
+    EXPECT_EQ(blocked.status, AcquireStatus::kInsufficientCapacity);
+    EXPECT_EQ(manager.records().lruToMru(), std::vector<RecordId>{published});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_A), std::optional<PageId>{0});
+    expectOnlyBaseState(manager, {1, 0}, {1, 0}, 1);
+
+    producer.release();
+    AcquireResult afterRelease = manager.acquireVanilla({}, 2 * kPAGE_SIZE);
+    ASSERT_EQ(afterRelease.status, AcquireStatus::kAcquired);
+    EXPECT_EQ(manager.records().size(), 0U);
+}
+
 TEST(ContextCacheManagerTests, ExactDuplicatePublicationMovesExistingRecordToMru)
 {
     ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 3);
