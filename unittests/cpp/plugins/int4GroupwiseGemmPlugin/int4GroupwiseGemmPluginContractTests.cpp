@@ -19,7 +19,8 @@
  * The group-size contract of the INT4 groupwise GEMM plugins, asserted at the
  * plugin boundary: the V1 plugin serves group 128 only, and the V2 plugin
  * serves multiples of 64, plus group 32 only when the CuTe DSL artifact carries
- * the _g32 variants.
+ * the _g32 variants. The V2 plugin also requires an output width that is a
+ * multiple of 8.
  * The scales tensor (position 2) is the only input whose shape depends on the
  * group size, so each case pins every other position as accepted and varies
  * the expected verdict on that position alone.
@@ -32,6 +33,7 @@
 
 #include <array>
 #include <memory>
+#include <utility>
 
 namespace trt_edgellm::plugins
 {
@@ -55,14 +57,15 @@ int32_t divUp(int32_t a, int32_t b)
     return (a + b - 1) / b;
 }
 
-std::unique_ptr<IPluginV3> createGemmPlugin(IPluginRegistry& registry, char const* name, int32_t groupSize)
+std::unique_ptr<IPluginV3> createGemmPlugin(
+    IPluginRegistry& registry, char const* name, int32_t groupSize, int32_t gemmN = kGemmN)
 {
     auto* creator = static_cast<IPluginCreatorV3One*>(registry.getCreator(name, kPluginVersion, kPluginNamespace));
     if (creator == nullptr)
     {
         return nullptr;
     }
-    int32_t n = kGemmN;
+    int32_t n = gemmN;
     int32_t k = kGemmK;
     int32_t gs = groupSize;
     std::array<PluginField, 3> const fields{PluginField("gemm_n", &n, PluginFieldType::kINT32, 1),
@@ -72,8 +75,8 @@ std::unique_ptr<IPluginV3> createGemmPlugin(IPluginRegistry& registry, char cons
     return std::unique_ptr<IPluginV3>(creator->createPlugin("group_size_contract", &fc, TensorRTPhase::kBUILD));
 }
 
-void expectPositionsAcceptGroupSize(
-    IPluginV3OneBuild* build, int32_t groupSize, bool weightsUseFragmentLayout, bool groupSizeAccepted)
+void expectPositionsAcceptGroupSize(IPluginV3OneBuild* build, int32_t groupSize, bool weightsUseFragmentLayout,
+    bool groupSizeAccepted, int32_t gemmN = kGemmN)
 {
     std::array<DynamicPluginTensorDesc, kNbInputs + kNbOutputs> desc{};
     for (auto& tensor : desc)
@@ -82,17 +85,17 @@ void expectPositionsAcceptGroupSize(
     }
     desc[0].desc.type = desc[3].desc.type = DataType::kHALF;
     desc[0].desc.dims = Dims{2, {kM, kGemmK}};
-    desc[3].desc.dims = Dims{2, {kM, kGemmN}};
+    desc[3].desc.dims = Dims{2, {kM, gemmN}};
     desc[1].desc.type = DataType::kINT8;
-    desc[1].desc.dims = weightsUseFragmentLayout ? Dims{2, {divUp(kGemmN, 128) * divUp(kGemmK, 64) * 8, 512}}
-                                                 : Dims{2, {kGemmN / 2, kGemmK}};
+    desc[1].desc.dims = weightsUseFragmentLayout ? Dims{2, {divUp(gemmN, 128) * divUp(kGemmK, 64) * 8, 512}}
+                                                 : Dims{2, {gemmN / 2, kGemmK}};
     desc[kScalesPos].desc.type = DataType::kHALF;
-    desc[kScalesPos].desc.dims = Dims{2, {kGemmK / groupSize, kGemmN}};
+    desc[kScalesPos].desc.dims = Dims{2, {kGemmK / groupSize, gemmN}};
     for (int32_t pos = 0; pos < kNbInputs + kNbOutputs; ++pos)
     {
         bool const expected = (pos == kScalesPos) ? groupSizeAccepted : true;
         EXPECT_EQ(build->supportsFormatCombination(pos, desc.data(), kNbInputs, kNbOutputs), expected)
-            << "groupSize=" << groupSize << " position=" << pos;
+            << "groupSize=" << groupSize << " N=" << gemmN << " position=" << pos;
     }
 }
 
@@ -137,6 +140,28 @@ TEST(Int4GroupwiseGemmPluginV2Contract, GroupSizeGate)
     }
 #endif
 }
+
+#ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+// Given an Int4GroupwiseGemmPluginV2 created for the build phase with group size 128 and an output width N of 130,
+// 136 or 160,
+// When TensorRT asks each input and output position whether it supports the matching tensors,
+// Then every position other than the scales accepts, and the scales reject N = 130, which is not a multiple of 8,
+// and accept 136 and 160.
+TEST(Int4GroupwiseGemmPluginV2Contract, OutputWidthGate)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    auto& registry = *getPluginRegistry();
+    for (auto const& [gemmN, accepted] :
+        std::array<std::pair<int32_t, bool>, 3>{{{130, false}, {136, true}, {160, true}}})
+    {
+        auto plugin = createGemmPlugin(registry, kV2Name, 128, gemmN);
+        ASSERT_NE(plugin, nullptr);
+        auto* build = static_cast<IPluginV3OneBuild*>(plugin->getCapabilityInterface(PluginCapabilityType::kBUILD));
+        ASSERT_NE(build, nullptr);
+        expectPositionsAcceptGroupSize(build, 128, /*weightsUseFragmentLayout=*/true, accepted, gemmN);
+    }
+}
+#endif
 
 TEST(Int4GroupwiseGemmPluginContract, GroupSizeGate)
 {

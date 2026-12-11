@@ -69,6 +69,12 @@ public:
     //! @brief Destructor
     ~Int4GroupwiseGemmPluginV2() override;
 
+    //! @brief Output width N of the GEMM
+    int32_t getGemmN() const noexcept
+    {
+        return mGemmN;
+    }
+
     //! @brief Return the plugin capability interface for given type
     nvinfer1::IPluginCapability* getCapabilityInterface(nvinfer1::PluginCapabilityType type) noexcept override;
 

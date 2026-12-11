@@ -19,7 +19,8 @@
  * Int4GroupwiseGemmPluginV2 with the live-tile tactic, at the plugin boundary:
  * which tactics a build is offered, that engines built with a timed tactic keep
  * loading, and that enqueue matches an FP32 host reference at the row counts
- * where the live-tile table of the test device changes variant.
+ * where the live-tile table of the test device changes variant. Also, how an
+ * engine with an output width the GEMM cannot serve is restored and enqueued.
  */
 
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
@@ -42,7 +43,9 @@
 #include <memory>
 #include <random>
 #include <set>
+#include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace trt_edgellm::plugins
@@ -376,6 +379,119 @@ TEST(Int4LiveTilePluginTest, EnqueueMatchesFp32ReferenceAcrossRowRanges)
             EXPECT_LT(maxDiff / (refMax + 1e-8f), 0.05f) << "M=" << m << " maxDiff=" << maxDiff << " refMax=" << refMax;
         }
     }
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// Given Int4GroupwiseGemmPluginV2 fields with output width N = 130, K = 256 and group size 128, restored for the
+// runtime phase as from an engine built before the plugin checked the output width,
+// When the creator rebuilds the plugin twice and the plugin is enqueued at M = 1 to 4, which route to the GEMV, and
+// at M = 16, which routes to the GEMM,
+// Then both creations return a plugin, the first run in this process logs the output width once, the GEMV launches
+// match an FP32 host reference, and the GEMM launch is refused without leaving an error on the stream.
+TEST(Int4LiveTilePluginTest, OutputWidthNotAMultipleOf8KeepsTheGemvAndRefusesTheGemm)
+{
+    ASSERT_NE(test::loadPluginLibrary(), nullptr);
+    constexpr int32_t n{130};
+    constexpr int32_t k{256};
+    constexpr int32_t groupSize{128};
+    constexpr int32_t gemmM{16};
+    constexpr int32_t scaleRows{k / groupSize};
+    std::string const reason = "the engine has output width " + std::to_string(n) + ",";
+    // The plugin logs the reason once per process, so only the first run of this test can see it.
+    static bool sFirstRun{true};
+    bool const firstRun = std::exchange(sFirstRun, false);
+
+    int64_t const lockBytes = static_cast<int64_t>(divUp(gemmM, 16)) * divUp(n, 128) * sizeof(int32_t);
+    testing::internal::CaptureStderr();
+    auto plugin = createPlugin(n, k, groupSize, lockBytes);
+    std::string const firstLog = testing::internal::GetCapturedStderr();
+    ASSERT_NE(plugin, nullptr);
+    EXPECT_EQ(firstLog.find(reason) != std::string::npos, firstRun) << firstLog;
+    testing::internal::CaptureStderr();
+    auto const again = createPlugin(n, k, groupSize, lockBytes);
+    std::string const repeatLog = testing::internal::GetCapturedStderr();
+    EXPECT_NE(again, nullptr);
+    EXPECT_EQ(repeatLog.find(reason), std::string::npos) << repeatLog;
+
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> activationDist(-1.f, 1.f);
+    std::uniform_real_distribution<float> scaleDist(0.01f, 0.2f);
+    std::vector<__half> hA(static_cast<size_t>(gemmM) * k);
+    std::vector<uint8_t> hPacked(static_cast<size_t>(n / 2) * k);
+    std::vector<__half> hScales(static_cast<size_t>(scaleRows) * n);
+    for (auto& v : hA)
+    {
+        v = __float2half(activationDist(rng));
+    }
+    for (auto& v : hPacked)
+    {
+        v = static_cast<uint8_t>(rng());
+    }
+    for (auto& v : hScales)
+    {
+        v = __float2half(scaleDist(rng));
+    }
+    int32_t const fragmentRows = kernel::int4CuteDslFragmentRows(n, k);
+    DeviceBuffer<__half> dA(hA.size()), dScales(hScales.size()), dC(static_cast<size_t>(gemmM) * n);
+    DeviceBuffer<uint8_t> dPacked(hPacked.size());
+    DeviceBuffer<int8_t> dFragments(static_cast<size_t>(fragmentRows) * 512);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dA.ptr, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice, stream), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dScales.ptr, hScales.data(), hScales.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dPacked.ptr, hPacked.data(), hPacked.size(), cudaMemcpyHostToDevice, stream), cudaSuccess);
+    ASSERT_EQ(kernel::launchModelOptInt4CuteDslRepack(dPacked.ptr, dFragments.ptr, n, k, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    auto* runtime = static_cast<IPluginV3OneRuntime*>(plugin->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+    std::unique_ptr<IPluginV3> attached(runtime->attachToContext(nullptr));
+    ASSERT_NE(attached, nullptr);
+    auto* rt = static_cast<IPluginV3OneRuntime*>(attached->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+    std::array<void const*, 3> const inputs{dA.ptr, dFragments.ptr, dScales.ptr};
+    std::array<void*, 1> const outputs{dC.ptr};
+    auto enqueueRows = [&](int32_t m) {
+        std::array<PluginTensorDesc, 3> const in{desc2d(m, k, DataType::kHALF),
+            desc2d(fragmentRows, 512, DataType::kINT8), desc2d(scaleRows, n, DataType::kHALF)};
+        PluginTensorDesc const out = desc2d(m, n, DataType::kHALF);
+        EXPECT_EQ(rt->onShapeChange(in.data(), 3, &out, 1), 0) << "M=" << m;
+        return rt->enqueue(in.data(), &out, inputs.data(), outputs.data(), nullptr, stream);
+    };
+
+    for (int32_t m = 1; m <= 4; ++m)
+    {
+        ASSERT_EQ(cudaMemsetAsync(dC.ptr, 0, static_cast<size_t>(m) * n * sizeof(__half), stream), cudaSuccess);
+        ASSERT_EQ(enqueueRows(m), 0) << "M=" << m;
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess) << "M=" << m;
+        std::vector<__half> hC(static_cast<size_t>(m) * n);
+        ASSERT_EQ(cudaMemcpy(hC.data(), dC.ptr, hC.size() * sizeof(__half), cudaMemcpyDeviceToHost), cudaSuccess);
+        float maxDiff{0.f}, refMax{0.f};
+        for (int32_t column = 0; column < n; ++column)
+        {
+            for (int32_t row = 0; row < m; ++row)
+            {
+                float reference{0.f};
+                for (int32_t kk = 0; kk < k; ++kk)
+                {
+                    reference += __half2float(hA[static_cast<size_t>(row) * k + kk])
+                        * static_cast<float>(signedNibble(hPacked, column, kk, k))
+                        * __half2float(hScales[static_cast<size_t>(kk / groupSize) * n + column]);
+                }
+                float const got = __half2float(hC[static_cast<size_t>(row) * n + column]);
+                ASSERT_TRUE(std::isfinite(got)) << "M=" << m << " row=" << row << " column=" << column;
+                maxDiff = std::max(maxDiff, std::abs(got - reference));
+                refMax = std::max(refMax, std::abs(reference));
+            }
+        }
+        EXPECT_LT(maxDiff / (refMax + 1e-8f), 0.05f) << "M=" << m << " maxDiff=" << maxDiff << " refMax=" << refMax;
+    }
+
+    EXPECT_NE(enqueueRows(gemmM), 0);
+    EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
