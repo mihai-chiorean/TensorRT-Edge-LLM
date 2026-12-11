@@ -117,6 +117,18 @@ std::vector<Int4TilePin> const& tilePins()
     return sPins;
 }
 
+// Queried once: the table follows the GPU the engine runs on, not the one it was built on.
+Int4LiveTileDevice const& liveTileDevice()
+{
+    static Int4LiveTileDevice const sDevice = [] {
+        size_t freeBytes{0};
+        size_t totalBytes{0};
+        CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
+        return Int4LiveTileDevice{getSMVersion(), getDeviceMultiProcessorCount(), static_cast<int64_t>(totalBytes)};
+    }();
+    return sDevice;
+}
+
 // EDGELLM_INT4_GEMM_TRACE=1 logs each distinct (shape, M, kernel) choice once.
 // variantIndex < 0 names the GEMV.
 void traceSelection(int32_t n, int32_t k, int32_t groupSize, int32_t m, int32_t tactic, int32_t variantIndex)
@@ -219,7 +231,7 @@ void Int4GroupwiseGemmPluginV2::resolveLiveTiles() noexcept
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
     try
     {
-        Int4LiveTileTable const table = int4LiveTileTable(getSMVersion());
+        Int4LiveTileTable const table = int4LiveTileTable(liveTileDevice());
         for (size_t i = 0; i < table.count; ++i)
         {
             Int4LiveTileRow const& row = table.rows[i];

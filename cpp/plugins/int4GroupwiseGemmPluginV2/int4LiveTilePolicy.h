@@ -71,17 +71,39 @@ namespace detail
 inline constexpr Int4LiveTileRow kInt4LiveTileSm87[] = {
 #include "int4LiveTileTableSm87.inc"
 };
+inline constexpr Int4LiveTileRow kInt4LiveTileSm87OrinNx16[] = {
+#include "int4LiveTileTableSm87OrinNx16.inc"
+};
 } // namespace detail
 
-//! Measured table for a compute capability (major * 10 + minor); empty where
-//! nothing was measured, which leaves the choice to TensorRT's build-time timing.
-constexpr Int4LiveTileTable int4LiveTileTable(int32_t smVersion) noexcept
+//! Properties of the GPU a plugin runs on that select its live-tile table.
+struct Int4LiveTileDevice
 {
-    if (smVersion == 87)
+    int32_t smVersion;   //!< Compute capability, major * 10 + minor.
+    int32_t smCount;     //!< Multiprocessor count.
+    int64_t memoryBytes; //!< Total device memory.
+};
+
+//! Orin NX 16 GB: SM87 with 8 multiprocessors and 16 GB. Other 8-SM Orin modules have 8 GB or less and were
+//! not measured, so they keep the default SM87 table.
+inline constexpr int32_t kInt4LiveTileOrinNxSmCount{8};
+inline constexpr int64_t kInt4LiveTileOrinNx16MinMemoryBytes{int64_t{12} << 30};
+
+//! Measured table for a device; empty where nothing was measured, which leaves the
+//! choice to TensorRT's build-time timing. The tables of one compute capability list
+//! the same shapes, so an engine built on one device finds rows on another.
+constexpr Int4LiveTileTable int4LiveTileTable(Int4LiveTileDevice const& device) noexcept
+{
+    if (device.smVersion != 87)
     {
-        return {detail::kInt4LiveTileSm87, sizeof(detail::kInt4LiveTileSm87) / sizeof(detail::kInt4LiveTileSm87[0])};
+        return {};
     }
-    return {};
+    if (device.smCount == kInt4LiveTileOrinNxSmCount && device.memoryBytes >= kInt4LiveTileOrinNx16MinMemoryBytes)
+    {
+        return {detail::kInt4LiveTileSm87OrinNx16,
+            sizeof(detail::kInt4LiveTileSm87OrinNx16) / sizeof(detail::kInt4LiveTileSm87OrinNx16[0])};
+    }
+    return {detail::kInt4LiveTileSm87, sizeof(detail::kInt4LiveTileSm87) / sizeof(detail::kInt4LiveTileSm87[0])};
 }
 
 //! Tile for m rows of a (n, k, groupSize) problem, or nullptr when the table has

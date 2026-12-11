@@ -69,12 +69,15 @@ int32_t divUp(int32_t a, int32_t b)
     return (a + b - 1) / b;
 }
 
-int32_t deviceSmVersion()
+Int4LiveTileDevice testDevice()
 {
-    int32_t major{}, minor{};
+    int32_t major{}, minor{}, smCount{};
+    size_t freeBytes{}, totalBytes{};
     EXPECT_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), cudaSuccess);
     EXPECT_EQ(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0), cudaSuccess);
-    return major * 10 + minor;
+    EXPECT_EQ(cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, 0), cudaSuccess);
+    EXPECT_EQ(cudaMemGetInfo(&freeBytes, &totalBytes), cudaSuccess);
+    return {major * 10 + minor, smCount, static_cast<int64_t>(totalBytes)};
 }
 
 std::unique_ptr<IPluginV3> createPlugin(int32_t n, int32_t k, int32_t groupSize, int64_t maxLockWorkspaceBytes = 0)
@@ -133,7 +136,7 @@ private:
 TEST(Int4LiveTilePluginTest, MeasuredShapeOffersOnlyTheLiveTileTactic)
 {
     ASSERT_NE(test::loadPluginLibrary(), nullptr);
-    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(deviceSmVersion()));
+    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(testDevice()));
     if (row == nullptr)
     {
         GTEST_SKIP() << "No live-tile table for this device";
@@ -146,7 +149,7 @@ TEST(Int4LiveTilePluginTest, MeasuredShapeOffersOnlyTheLiveTileTactic)
 TEST(Int4LiveTilePluginTest, SwitchOffOffersTheTimedVariants)
 {
     ASSERT_NE(test::loadPluginLibrary(), nullptr);
-    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(deviceSmVersion()));
+    Int4LiveTileRow const* const row = firstUsableRow(int4LiveTileTable(testDevice()));
     if (row == nullptr)
     {
         GTEST_SKIP() << "No live-tile table for this device";
@@ -167,7 +170,7 @@ TEST(Int4LiveTilePluginTest, UnmeasuredShapeOffersTheTimedVariants)
 {
     ASSERT_NE(test::loadPluginLibrary(), nullptr);
     constexpr int32_t kN{384}, kK{192};
-    ASSERT_EQ(int4LiveTileSelect(int4LiveTileTable(deviceSmVersion()), kN, kK, 128, 12), nullptr);
+    ASSERT_EQ(int4LiveTileSelect(int4LiveTileTable(testDevice()), kN, kK, 128, 12), nullptr);
     auto plugin = createPlugin(kN, kK, 128);
     ASSERT_NE(plugin, nullptr);
     auto const tactics = offeredTactics(*plugin);
@@ -261,7 +264,7 @@ std::vector<int32_t> rowCountsOf(Int4LiveTileTable table, int32_t n, int32_t k, 
 TEST(Int4LiveTilePluginTest, EnqueueMatchesFp32ReferenceAcrossRowRanges)
 {
     ASSERT_NE(test::loadPluginLibrary(), nullptr);
-    Int4LiveTileTable const table = int4LiveTileTable(deviceSmVersion());
+    Int4LiveTileTable const table = int4LiveTileTable(testDevice());
     if (firstUsableRow(table) == nullptr)
     {
         GTEST_SKIP() << "No live-tile table for this device";

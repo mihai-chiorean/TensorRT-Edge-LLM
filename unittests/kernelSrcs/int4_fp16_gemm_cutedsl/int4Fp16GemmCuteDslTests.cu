@@ -392,33 +392,39 @@ std::vector<Int4GemmTestConfig> buildConfigs()
     v.push_back(Int4GemmTestConfig{200, 160, 768, 16, 128, 64, 4, 1, 192, 1});
     v.push_back(Int4GemmTestConfig{64, 128, 768, 16, 128, 64, 4, 2, 192, 1});
 
-    // Every (variant, K, group size) the SM87 live-tile table routes, at both ends
+    // Every (variant, K, group size) the SM87 live-tile tables route, at both ends
     // of its row range. N is cut to two tiles and M is capped: the reference is
     // computed on the host.
     constexpr int32_t kLiveTileN = 256, kLiveTileMaxM = 256;
-    trt_edgellm::plugins::Int4LiveTileTable const table = trt_edgellm::plugins::int4LiveTileTable(87);
+    constexpr int64_t kGiB = int64_t{1} << 30;
     std::set<std::array<int32_t, 6>> seen;
-    int32_t previousMaxM = 0;
-    for (size_t i = 0; i < table.count; ++i)
+    for (trt_edgellm::plugins::Int4LiveTileDevice const device :
+        {trt_edgellm::plugins::Int4LiveTileDevice{87, 16, 32 * kGiB},
+            trt_edgellm::plugins::Int4LiveTileDevice{87, 8, 16 * kGiB}})
     {
-        auto const& row = table.rows[i];
-        bool const firstOfShape = i == 0 || row.n != table.rows[i - 1].n || row.k != table.rows[i - 1].k
-            || row.groupSize != table.rows[i - 1].groupSize;
-        int32_t const lowM = firstOfShape ? 1 : previousMaxM + 1;
-        previousMaxM = row.maxM;
-        if (row.groupSize == 32 && !kHasGroup32)
+        trt_edgellm::plugins::Int4LiveTileTable const table = trt_edgellm::plugins::int4LiveTileTable(device);
+        int32_t previousMaxM = 0;
+        for (size_t i = 0; i < table.count; ++i)
         {
-            continue;
-        }
-        for (int32_t const m : {lowM, row.maxM})
-        {
-            if (m > kLiveTileMaxM
-                || !seen.insert({m, row.k, row.groupSize, row.tile.bM, row.tile.stages, row.tile.splitK}).second)
+            auto const& row = table.rows[i];
+            bool const firstOfShape = i == 0 || row.n != table.rows[i - 1].n || row.k != table.rows[i - 1].k
+                || row.groupSize != table.rows[i - 1].groupSize;
+            int32_t const lowM = firstOfShape ? 1 : previousMaxM + 1;
+            previousMaxM = row.maxM;
+            if (row.groupSize == 32 && !kHasGroup32)
             {
                 continue;
             }
-            v.push_back(Int4GemmTestConfig{m, std::min(row.n, kLiveTileN), row.k, row.tile.bM, 128, 64, row.tile.stages,
-                row.tile.splitK, row.groupSize, 1});
+            for (int32_t const m : {lowM, row.maxM})
+            {
+                if (m > kLiveTileMaxM
+                    || !seen.insert({m, row.k, row.groupSize, row.tile.bM, row.tile.stages, row.tile.splitK}).second)
+                {
+                    continue;
+                }
+                v.push_back(Int4GemmTestConfig{m, std::min(row.n, kLiveTileN), row.k, row.tile.bM, 128, 64,
+                    row.tile.stages, row.tile.splitK, row.groupSize, 1});
+            }
         }
     }
     return v;

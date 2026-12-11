@@ -86,18 +86,25 @@ TEST(Int4LiveTilePolicyTest, ShapeAndGroupSizeMustMatch)
     EXPECT_TRUE(*tile == (Int4GemmTile{32, 3, 2}));
 }
 
-TEST(Int4LiveTilePolicyTest, UnmeasuredDevicesHaveNoTable)
+constexpr int64_t kGiB{int64_t{1} << 30};
+// Values read on the boards: AGX Orin 32 GB devkit 16 SMs and 32,092,401,664 B; Orin NX 16 GB 8 SMs and
+// 16,288,133,120 B.
+constexpr Int4LiveTileDevice kAgxOrin32{87, 16, 32092401664};
+constexpr Int4LiveTileDevice kAgxOrin64{87, 16, 64 * kGiB};
+constexpr Int4LiveTileDevice kOrinNx16{87, 8, 16288133120};
+
+std::set<std::tuple<int32_t, int32_t, int32_t>> shapesOf(Int4LiveTileTable table)
 {
-    for (int32_t const sm : {0, 80, 86, 89, 100, 110, 121})
+    std::set<std::tuple<int32_t, int32_t, int32_t>> shapes;
+    for (size_t i = 0; i < table.count; ++i)
     {
-        EXPECT_EQ(int4LiveTileTable(sm).count, 0u) << sm;
-        EXPECT_EQ(int4LiveTileSelect(int4LiveTileTable(sm), 10240, 2560, 32, 12), nullptr) << sm;
+        shapes.insert({table.rows[i].n, table.rows[i].k, table.rows[i].groupSize});
     }
+    return shapes;
 }
 
-TEST(Int4LiveTilePolicyTest, Sm87TableIsWellFormed)
+void expectWellFormed(Int4LiveTileTable table)
 {
-    Int4LiveTileTable const table = int4LiveTileTable(87);
     ASSERT_GT(table.count, 0u);
     std::set<std::tuple<int32_t, int32_t, int32_t>> closedShapes;
     for (size_t i = 0; i < table.count; ++i)
@@ -131,20 +138,84 @@ TEST(Int4LiveTilePolicyTest, Sm87TableIsWellFormed)
     }
 }
 
-TEST(Int4LiveTilePolicyTest, Sm87CoversGemma4E4BGroup32Decoder)
+void expectCoversGemma4E4BGroup32Decoder(Int4LiveTileTable table)
 {
-    Int4LiveTileTable const table = int4LiveTileTable(87);
     constexpr std::array<std::array<int32_t, 2>, 12> kShapes{
         {{10240, 2560}, {2560, 10240}, {2048, 2560}, {2560, 2048}, {512, 2560}, {256, 2560}, {2560, 256}, {4096, 2560},
             {2560, 4096}, {1024, 2560}, {10752, 2560}, {262144, 2560}}};
     for (auto const& shape : kShapes)
     {
-        for (int32_t const m : {1, 12, 24, 32, 4096, 12288})
+        for (int32_t const m : {1, 12, 16, 24, 32, 4096, 12288})
         {
             EXPECT_NE(int4LiveTileSelect(table, shape[0], shape[1], 32, m), nullptr)
                 << shape[0] << "x" << shape[1] << " M=" << m;
         }
     }
+}
+
+TEST(Int4LiveTilePolicyTest, UnmeasuredDevicesHaveNoTable)
+{
+    for (int32_t const sm : {0, 80, 86, 89, 100, 110, 121})
+    {
+        for (int32_t const smCount : {8, 16})
+        {
+            Int4LiveTileDevice const device{sm, smCount, 16 * kGiB};
+            EXPECT_EQ(int4LiveTileTable(device).count, 0u) << sm;
+            EXPECT_EQ(int4LiveTileSelect(int4LiveTileTable(device), 10240, 2560, 32, 12), nullptr) << sm;
+        }
+    }
+}
+
+TEST(Int4LiveTilePolicyTest, OrinNx16SelectsItsOwnTable)
+{
+    Int4LiveTileTable const nx = int4LiveTileTable(kOrinNx16);
+    Int4LiveTileTable const agx = int4LiveTileTable(kAgxOrin32);
+    EXPECT_NE(nx.rows, agx.rows);
+    EXPECT_EQ(int4LiveTileTable(Int4LiveTileDevice{87, 8, kInt4LiveTileOrinNx16MinMemoryBytes}).rows, nx.rows);
+}
+
+TEST(Int4LiveTilePolicyTest, OtherSm87DevicesKeepTheDefaultTable)
+{
+    Int4LiveTileTable const agx = int4LiveTileTable(kAgxOrin32);
+    EXPECT_EQ(int4LiveTileTable(kAgxOrin64).rows, agx.rows);
+    // 8-SM modules with 8 GB or less, and other SM counts.
+    for (Int4LiveTileDevice const device : {Int4LiveTileDevice{87, 8, 8 * kGiB},
+             Int4LiveTileDevice{87, 8, kInt4LiveTileOrinNx16MinMemoryBytes - 1}, Int4LiveTileDevice{87, 4, 4 * kGiB},
+             Int4LiveTileDevice{87, 14, 32 * kGiB}, Int4LiveTileDevice{87, 16, 16 * kGiB}})
+    {
+        EXPECT_EQ(int4LiveTileTable(device).rows, agx.rows) << device.smCount << " SMs, " << device.memoryBytes;
+    }
+}
+
+TEST(Int4LiveTilePolicyTest, Sm87TablesAreWellFormed)
+{
+    {
+        SCOPED_TRACE("AGX Orin table");
+        expectWellFormed(int4LiveTileTable(kAgxOrin32));
+    }
+    {
+        SCOPED_TRACE("Orin NX 16 GB table");
+        expectWellFormed(int4LiveTileTable(kOrinNx16));
+    }
+}
+
+TEST(Int4LiveTilePolicyTest, Sm87TablesCoverGemma4E4BGroup32Decoder)
+{
+    {
+        SCOPED_TRACE("AGX Orin table");
+        expectCoversGemma4E4BGroup32Decoder(int4LiveTileTable(kAgxOrin32));
+    }
+    {
+        SCOPED_TRACE("Orin NX 16 GB table");
+        expectCoversGemma4E4BGroup32Decoder(int4LiveTileTable(kOrinNx16));
+    }
+}
+
+// A layer gets the live-tile tactic at build time when the build device's table lists its shape, and looks the
+// variant up in the run device's table; equal shape sets keep every such layer on a measured row.
+TEST(Int4LiveTilePolicyTest, Sm87TablesListTheSameShapes)
+{
+    EXPECT_EQ(shapesOf(int4LiveTileTable(kOrinNx16)), shapesOf(int4LiveTileTable(kAgxOrin32)));
 }
 
 TEST(Int4LiveTilePolicyTest, UnmeasuredRuleFitsTheRowsWithoutSplitK)
