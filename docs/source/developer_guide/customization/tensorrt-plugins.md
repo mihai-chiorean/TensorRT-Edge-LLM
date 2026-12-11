@@ -236,9 +236,17 @@ depends on the row count `M` of the launch. The plugin selects it in one of two 
   variant from the table by the live `M`. Repeated builds then run the same kernels, and speculative verification
   (for example 12 rows with one decode slot and 24 with two) runs the tile measured for those rows.
 
-The table is `cpp/plugins/int4GroupwiseGemmPluginV2/int4LiveTileTableSm<NN>.inc`, one file per compute capability.
-Only SM87 has one. It lists the Gemma 4 E4B decoder shapes at group size 32 for `M` from 1 to 8192 (LM head up to
-64), measured on a Jetson AGX Orin. Other devices, and shapes the table does not list, keep the timed tactics.
+The tables are in `cpp/plugins/int4GroupwiseGemmPluginV2/`. Only SM87 has them, two:
+`int4LiveTileTableSm87.inc` (measured on a Jetson AGX Orin; every SM87 device uses it unless the next one applies) and
+`int4LiveTileTableSm87OrinNx16.inc` (Jetson Orin NX 16 GB). When the plugin is created, at engine build and at engine
+deserialization, it reads the compute capability, multiprocessor count and total memory of the current GPU once: SM87
+with 8 multiprocessors and at least 12 GiB selects the Orin NX table. Both tables list the Gemma 4 E4B decoder shapes
+at group size 32 for `M` from 1 to 8192 (LM head up to 64). Other compute capabilities, and shapes the table does not
+list, keep the timed tactics.
+
+The engine stores only the tactic id, not the table. An engine built on one SM87 device and run on another follows
+the table of the device it runs on, without a rebuild. The two SM87 tables list the same shapes, so every layer that
+was given the live-tile tactic at build time finds its rows on either device.
 
 A table describes one kernel archive: the timings are those of the generated kernel objects, and a different
 generation of the same variants (another CuTe DSL version or kernel source) moves the crossover points. The file
@@ -265,6 +273,11 @@ python3 scripts/int4_live_tile_table.py run1.csv run2.csv --sm 87 \
 ./build/bin/unitTests/unitTestPlugins --gtest_filter='Int4LiveTile*'
 ./build/bin/unitTests/unitTestCuteDslKernels --gtest_filter='*Int4Fp16GemmAllVariants*'
 ```
+
+The Orin NX table is not written by the script. On that device the kernel bench ranked several variants differently
+from the same kernels inside a running engine, so its cells were chosen in the engine: one variant pinned for one
+shape with `EDGELLM_INT4_GEMM_PIN`, timing the speculative verify step at 12, 16, 24 and 32 rows. Cells that
+measurement did not cover keep the `int4LiveTileTableSm87.inc` choice. The file header lists what was measured.
 
 The GEMV-or-GEMM routing for small `M` is unchanged and runs first; the table only names the GEMM variant.
 The choice is a function of the tactic and `M`, and `M` is part of the binding shapes that key the runtime's CUDA
