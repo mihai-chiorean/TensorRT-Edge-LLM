@@ -201,9 +201,13 @@ Group-32 checkpoints (symmetric Q4_0-style QAT weights) are served only by this 
 when the CuTe DSL artifact carries the `_g32` variants. Of the prebuilt artifacts in
 `kernelSrcs/cuteDSLPrebuilt`, only the sm_87 one carries them.
 
-The fragment layout supports any positive output width. The final 128-channel
+The output width must be a multiple of 8: the GEMM loads eight FP16 scales with
+each 16-byte copy, so every row of the scales tensor has to start 16-byte
+aligned. The plugin rejects other widths when the engine is built. An engine
+built with such a width before this check still loads; the plugin logs the
+reason and refuses the launches that would run the GEMM. The final 128-channel
 fragment is bounds-predicated by both the GEMM and GEMV kernels, so narrow
-projections retain their native output shape.
+projections that meet this rule retain their native output shape.
 
 **Configuration Parameters**:
 - `N`: Output feature dimensions of the GEMM operation

@@ -28,6 +28,7 @@
 #include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <memory>
 #include <mutex>
 #include <set>
 
@@ -64,6 +65,15 @@ inline int64_t leadingVolume(Dims const& dims)
         volume *= dims.d[i];
     }
     return volume;
+}
+
+// The GEMM stages each thread's eight FP16 scales of a row with one 16-byte cp.async, so every row of the [K / group,
+// N] scales tensor must start 16-byte aligned. The GEMV loads scales one at a time and serves any N.
+constexpr int32_t kGEMM_OUTPUT_WIDTH_ALIGNMENT{8};
+
+inline bool gemmServesOutputWidth(int32_t N)
+{
+    return N > 0 && N % kGEMM_OUTPUT_WIDTH_ALIGNMENT == 0;
 }
 
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
@@ -447,6 +457,17 @@ bool Int4GroupwiseGemmPluginV2::supportsFormatCombination(int32_t pos, DynamicPl
                 });
                 status = false;
             }
+            if (!gemmServesOutputWidth(mGemmN))
+            {
+                static std::once_flag sUnalignedOutputWidthFlag;
+                std::call_once(sUnalignedOutputWidthFlag, [this] {
+                    LOG_ERROR(
+                        "Int4GroupwiseGemmPluginV2: output width %d is not a multiple of %d, which the CuTe DSL "
+                        "GEMM's 16-byte scale loads require",
+                        mGemmN, kGEMM_OUTPUT_WIDTH_ALIGNMENT);
+                });
+                status = false;
+            }
 #endif
             status &= mGroupSize > 0 && tensorDesc.dims.d[0] == mGemmK / mGroupSize;
             status &= tensorDesc.dims.d[1] == mGemmN;
@@ -579,7 +600,7 @@ int32_t Int4GroupwiseGemmPluginV2::enqueue(PluginTensorDesc const* inputDesc, Pl
 #endif
 
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
-        if (!cuteDslInt4GemmLoadModules(mGroupSize))
+        if (!gemmServesOutputWidth(mGemmN) || !cuteDslInt4GemmLoadModules(mGroupSize))
         {
             return -1;
         }
@@ -805,13 +826,27 @@ char const* Int4GroupwiseGemmPluginV2Creator::getPluginVersion() const noexcept
 }
 
 IPluginV3* Int4GroupwiseGemmPluginV2Creator::createPlugin(
-    char const* name, PluginFieldCollection const* fc, TensorRTPhase /* phase */) noexcept
+    char const* name, PluginFieldCollection const* fc, [[maybe_unused]] TensorRTPhase phase) noexcept
 {
     try
     {
-        Int4GroupwiseGemmPluginV2* plugin = new Int4GroupwiseGemmPluginV2(std::string(name), fc);
+        auto plugin = std::make_unique<Int4GroupwiseGemmPluginV2>(std::string(name), fc);
+#ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+        // An engine built before the output-width check still loads: TensorRT 10.16 crashes when a runtime-phase
+        // creator returns null, while enqueue refuses the GEMM launches cleanly.
+        if (phase == TensorRTPhase::kRUNTIME && !gemmServesOutputWidth(plugin->getGemmN()))
+        {
+            static std::once_flag sUnalignedOutputWidthFlag;
+            std::call_once(sUnalignedOutputWidthFlag, [&plugin, name] {
+                LOG_ERROR(
+                    "Int4GroupwiseGemmPluginV2 '%s': the engine has output width %d, which is not a multiple of %d; "
+                    "launches routed to the CuTe DSL GEMM will fail",
+                    name, plugin->getGemmN(), kGEMM_OUTPUT_WIDTH_ALIGNMENT);
+            });
+        }
+#endif
         plugin->setPluginNamespace(mNamespace.c_str());
-        return plugin;
+        return plugin.release();
     }
     catch (std::exception const& e)
     {
