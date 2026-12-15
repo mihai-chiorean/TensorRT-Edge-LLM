@@ -235,12 +235,16 @@ class OpenAIServingChat:
         except PermissionError as exc:
             raise ServerError(str(exc), status_code=403) from exc
         try:
-            tool_config = validate_tool_request(request.messages,
-                                                request.tools,
-                                                request.tool_choice,
-                                                request.parallel_tool_calls)
+            tool_config = validate_tool_request(
+                request.messages,
+                request.tools,
+                request.tool_choice,
+                request.parallel_tool_calls,
+                known_tools=request.known_tools)
         except ValueError as exc:
-            raise InvalidRequestError(str(exc), param="tools") from exc
+            raise InvalidRequestError(str(exc),
+                                      param=getattr(exc, "param",
+                                                    "tools")) from exc
         if (tool_config.parse_output
                 and tool_config.tool_choice in {"auto", "required"}
                 and not self._config.enable_auto_tool_choice):

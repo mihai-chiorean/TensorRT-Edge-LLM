@@ -865,3 +865,251 @@ def test_gemma4_rejects_non_finite_numbers(tmp_path, value):
     with pytest.raises(tool_calling.ToolProtocolError):
         parse_assistant_output(f"call:set_volume{{percent:{value}}}", config,
                                str(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# known_tools: callable but not rendered
+# ---------------------------------------------------------------------------
+
+
+def _function_tool(name, properties):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "parameters": {
+                "type": "object",
+                "properties": properties
+            },
+        },
+    }
+
+
+def _volume_tool():
+    return _function_tool(
+        "set_volume", {
+            "percent": {
+                "type": "integer"
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["quiet", "loud"]
+            },
+        })
+
+
+def _lights_tool():
+    return _function_tool("set_lights", {"on": {"type": "boolean"}})
+
+
+def _gemma_known_config(tmp_path, tools=(), known=(), tool_choice=None):
+    (tmp_path / "config.json").write_text(json.dumps({"model": "gemma4_text"}))
+    return validate_tool_request([{
+        "role": "user",
+        "content": "Go"
+    }],
+                                 list(tools),
+                                 tool_choice,
+                                 known_tools=list(known))
+
+
+def _stream_calls(config, model_dir, pieces):
+    events = []
+    parser = _gemma_stream(config, model_dir)
+    for piece in pieces:
+        events.extend(parser.feed(piece))
+    events.extend(parser.finish())
+    return [(e["tool_call"].name, json.loads(e["tool_call"].arguments))
+            for e in events if e["type"] == "tool_call"]
+
+
+def test_known_tool_call_is_parsed_and_typed_like_a_declared_one(tmp_path):
+    known = _gemma_known_config(tmp_path,
+                                tools=[_lights_tool()],
+                                known=[_volume_tool()])
+    declared = _gemma_known_config(tmp_path,
+                                   tools=[_lights_tool(),
+                                          _volume_tool()])
+    text = "<|tool_call>call:set_volume{mode:loud,percent:75}<tool_call|>"
+    expected = [("set_volume", {"mode": "loud", "percent": 75})]
+    for config in (known, declared):
+        parsed = parse_assistant_output(text, config, str(tmp_path))
+        assert [(c.name, json.loads(c.arguments))
+                for c in parsed.tool_calls] == expected
+        assert _stream_calls(config, tmp_path, list(text)) == expected
+        # Unquoted bare words are accepted only for string-typed parameters,
+        # so typing must come from the known tool's schema.
+        with pytest.raises(tool_calling.ToolProtocolError) as raised:
+            parse_assistant_output("call:set_volume{percent:loud}", config,
+                                   str(tmp_path))
+        assert raised.value.reason == "malformed"
+
+
+def test_known_only_request_parses_output_and_renders_nothing(tmp_path):
+    config = _gemma_known_config(tmp_path, known=[_volume_tool()])
+    assert config.tools == []
+    assert config.tool_choice == "auto"
+    assert config.parse_output
+    assert config.render_tool_choice == "none"
+    parsed = parse_assistant_output("call:set_volume{percent:5}", config,
+                                    str(tmp_path))
+    assert [c.name for c in parsed.tool_calls] == ["set_volume"]
+
+
+@pytest.mark.parametrize("text", [
+    "call:unknown{}",
+    "<|tool_call>call:unknown{percent:5}<tool_call|>",
+])
+def test_tool_in_neither_list_is_unauthorized(tmp_path, text):
+    config = _gemma_known_config(tmp_path,
+                                 tools=[_lights_tool()],
+                                 known=[_volume_tool()])
+    with pytest.raises(tool_calling.ToolProtocolError) as raised:
+        parse_assistant_output(text, config, str(tmp_path))
+    assert raised.value.reason == "unauthorized"
+    with pytest.raises(tool_calling.ToolProtocolError) as streamed:
+        _stream_calls(config, tmp_path, list(text))
+    assert streamed.value.reason == "unauthorized"
+
+
+def test_tool_choice_none_disables_known_tool_parsing(tmp_path):
+    config = _gemma_known_config(tmp_path,
+                                 known=[_volume_tool()],
+                                 tool_choice="none")
+    assert not config.parse_output
+    parsed = parse_assistant_output("call:set_volume{percent:5}", config,
+                                    str(tmp_path))
+    assert parsed.tool_calls == []
+
+
+def test_known_tool_can_be_forced_and_required(tmp_path):
+    forced = _gemma_known_config(tmp_path,
+                                 tools=[_lights_tool()],
+                                 known=[_volume_tool()],
+                                 tool_choice={
+                                     "type": "function",
+                                     "function": {
+                                         "name": "set_volume"
+                                     }
+                                 })
+    assert forced.forced_name == "set_volume"
+    with pytest.raises(tool_calling.ToolProtocolError):
+        parse_assistant_output("call:set_lights{on:true}", forced,
+                               str(tmp_path))
+    required = _gemma_known_config(tmp_path,
+                                   known=[_volume_tool()],
+                                   tool_choice="required")
+    assert required.render_tool_choice == "required"
+    with pytest.raises(ValueError, match="requires at least one tool"):
+        _gemma_known_config(tmp_path, tool_choice="required")
+
+
+def test_name_in_both_lists_is_rejected_on_known_tools():
+    with pytest.raises(
+            tool_calling.ToolRequestError,
+            match="both 'tools' and 'known_tools': set_volume") as raised:
+        validate_tool_request([], [_volume_tool()],
+                              known_tools=[_volume_tool()])
+    assert raised.value.param == "known_tools"
+
+
+@pytest.mark.parametrize(("entry", "message"), [
+    ("x", r"known_tools\[1\] must be an object"),
+    ({
+        "type": "retrieval"
+    }, r"known_tools\[1\].type must be 'function'"),
+    ({
+        "type": "function",
+        "function": {
+            "name": ""
+        }
+    }, r"known_tools\[1\].function.name must be a string"),
+    ({
+        "type": "function",
+        "function": {
+            "name": "other",
+            "parameters": []
+        }
+    }, r"known_tools\[1\].function.parameters must be an object"),
+    (_volume_tool(), "Duplicate tool name: set_volume"),
+])
+def test_invalid_known_tools_get_the_tools_validation_errors(entry, message):
+    with pytest.raises(tool_calling.ToolRequestError, match=message) as raised:
+        validate_tool_request([], None, known_tools=[_volume_tool(), entry])
+    assert raised.value.param == "known_tools"
+    with pytest.raises(tool_calling.ToolRequestError):
+        validate_tool_request([], {"not": "an array"})
+    with pytest.raises(tool_calling.ToolRequestError, match="'known_tools'"):
+        validate_tool_request([], None, known_tools={"not": "an array"})
+
+
+def test_schema_violations_are_typed_but_not_validated(tmp_path):
+    """The server types arguments from the schema; it does not enforce enums,
+    required fields or JSON types of quoted values. Declared and known tools
+    behave the same."""
+    known = _gemma_known_config(tmp_path, known=[_volume_tool()])
+    declared = _gemma_known_config(tmp_path, tools=[_volume_tool()])
+    for config in (known, declared):
+        parsed = parse_assistant_output(
+            'call:set_volume{mode:<|"|>deafening<|"|>,extra:1}', config,
+            str(tmp_path))
+        assert json.loads(parsed.tool_calls[0].arguments) == {
+            "mode": "deafening",
+            "extra": 1,
+        }
+
+
+class _FakeRenderModule:
+
+    class ToolDefinition:
+        pass
+
+    class ToolChoice:
+        pass
+
+    class ToolChoiceMode:
+        NONE = "NONE"
+        AUTO = "AUTO"
+        REQUIRED = "REQUIRED"
+        FUNCTION = "FUNCTION"
+
+
+def _render_inputs(config):
+    from tensorrt_edgellm.server.runtime.engine import (
+        _convert_tool_choice_to_cpp, _convert_tools_to_cpp)
+    rt = _FakeRenderModule
+    choice = _convert_tool_choice_to_cpp(rt, config)
+    return ([vars(tool) for tool in _convert_tools_to_cpp(rt, config)],
+            (choice.mode, choice.function_name),
+            tool_calling.inject_tool_requirement([{
+                "role": "user",
+                "content": "Go"
+            }], config), config.parallel_tool_calls)
+
+
+def test_render_inputs_do_not_depend_on_known_tools():
+    """Everything the chat template receives comes from ``tools`` and
+    ``tool_choice``; adding, removing or reordering known tools changes no
+    render input."""
+    weather = _function_tool("get_weather", {"city": {"type": "string"}})
+    known = [_volume_tool(), _lights_tool(), weather]
+    messages = [{"role": "user", "content": "Go"}]
+
+    def render(tools, known_tools, tool_choice=None):
+        return _render_inputs(
+            validate_tool_request(messages,
+                                  tools,
+                                  tool_choice,
+                                  known_tools=known_tools))
+
+    for tools, choice in (([], None), ([weather], None),
+                          ([weather], "required"), ([weather], "none")):
+        rest = [tool for tool in known if tool not in tools]
+        baseline = render(tools, None, choice)
+        assert render(tools, rest, choice) == baseline
+        assert render(tools, list(reversed(rest)), choice) == baseline
+        assert render(tools, rest[1:], choice) == baseline
+    assert render([], None)[:2] == ([], ("NONE", ""))
+    assert render([weather], None)[1] == ("AUTO", "")
+    assert [tool["name"]
+            for tool in render([weather], known[:2])[0]] == ["get_weather"]

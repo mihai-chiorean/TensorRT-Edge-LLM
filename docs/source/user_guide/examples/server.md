@@ -633,6 +633,27 @@ in its provider template; the automatic parser detects this, and
 Streaming responses emit indexed tool-call deltas as soon as each generated
 call is complete and end with `finish_reason="tool_calls"`.
 
+A call to a tool the request does not list is rejected with HTTP 502, error
+code `invalid_tool_call` and `reason` `unauthorized`; a call whose arguments
+cannot be parsed gets `reason` `malformed`. Argument values are typed from the
+tool's JSON schema, but the schema is not enforced (enums, required fields).
+
+The `known_tools` extension field takes the same function-tool objects as
+`tools`, for tools the model already knows (for example from a LoRA adapter).
+They are not rendered into the prompt, which depends only on `tools` and
+`tool_choice`, but their calls are parsed, typed and accepted exactly like calls
+to `tools`. A name may not appear in both lists (HTTP 400, `param`
+`known_tools`). A request with only `known_tools` renders no tool declarations
+and still parses tool calls; `tool_choice` may name a known tool.
+
+```json
+{
+  "messages": [{"role": "user", "content": "Turn the lights on"}],
+  "tools": [{"type": "function", "function": {"name": "new_tool", "parameters": {"type": "object", "properties": {}}}}],
+  "known_tools": [{"type": "function", "function": {"name": "set_lights", "parameters": {"type": "object", "properties": {"on": {"type": "boolean"}}}}}]
+}
+```
+
 Gemma 4 checkpoints (selected by `model_type`, so derivatives such as
 Nemotron Bolt are covered too) use the `gemma4` reasoning parser. It returns the
 `<|channel>thought\n...<channel|>` block as `reasoning_content`; the native tool

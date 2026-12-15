@@ -112,6 +112,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
     min_p: float = Field(default=0.0, ge=0.0, le=1.0)
     repetition_penalty: float = Field(default=1.0, gt=0.0)
     tools: Optional[List[Dict[str, Any]]] = None
+    # Extension: function tools the model already knows. Calls to them are
+    # parsed and authorized like calls to ``tools``; they are not rendered.
+    known_tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Union[str, Dict[str, Any]]] = None
     parallel_tool_calls: bool = True
     response_format: Optional[Dict[str, Any]] = None
