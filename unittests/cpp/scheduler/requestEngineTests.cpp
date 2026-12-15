@@ -165,6 +165,8 @@ struct FakeScript
     bool throwOnCapabilities{false};
     //! Every request runs on a decoder that takes one set of sampling parameters per batch.
     bool uniformSampling{false};
+    //! A grammar-constrained request needs the session to itself, as it does in a compact session.
+    bool guidedExclusive{true};
     //! Report context-cache counters, with one committed publication per request completed so far.
     bool reportsContextCache{false};
     //! How long reading those counters takes once a request has completed.
@@ -183,7 +185,7 @@ struct FakeScript
 //! A stand-in for the runtime session: seats whatever the engine admits, emits one token per
 //! resident per decode step, finishes a resident when its budget is spent, and materializes the
 //! prompt back as the output text so a test can tell results apart. A grammar-constrained request
-//! is exclusive, as it is on the real session.
+//! is exclusive when the script says so, as it is in a compact session.
 class FakeSession final : public RuntimeSession
 {
 public:
@@ -226,7 +228,7 @@ public:
         resident.channel = request.streamChannels.empty() ? nullptr : request.streamChannels.front();
         resident.cancelToken = std::move(cancelToken);
         resident.joiner = intoRunning;
-        resident.exclusive = isGuided(request);
+        resident.exclusive = mScript.guidedExclusive && isGuided(request);
         mPrompts[resident.ref.slot] = promptOf(request);
         mResidents.push_back(std::move(resident));
         mPending = mResidents.back().ref;
@@ -351,7 +353,7 @@ public:
 
     bool requiresExclusiveAdmission(LLMGenerationRequest const& request) const noexcept override
     {
-        return isGuided(request);
+        return mScript.guidedExclusive && isGuided(request);
     }
 
     bool requiresUniformSampling(LLMGenerationRequest const&) const noexcept override
@@ -1434,6 +1436,43 @@ TEST(RequestEngineTests, IncompatibleHeadWaitsForEmptySession)
         EXPECT_EQ(script.sessions.load(), 1) << "the head is admitted into the same, emptied session";
         EXPECT_GT(engine.metrics().*testCase.stalls, 0U);
     }
+}
+
+TEST(RequestEngineTests, GuidedRequestsShareTheSessionWhenItServesThemBesideOthers)
+{
+    // The engine holds a grammar-constrained request back only on the session's word
+    // (requiresExclusiveAdmission): where the session serves it beside other residents, it joins a
+    // plain resident, and another constrained request joins it, without a guided stall.
+    FakeScript script;
+    script.tokensPerRequest = 20;
+    script.guidedExclusive = false;
+    Gate gate;
+    holdFirstDecode(script, gate);
+    EngineConfig config;
+    config.maxBatchSize = 3;
+    RequestEngine engine(fakeSessions(script), config);
+
+    auto guidedRequest = [](std::string prompt) {
+        LLMGenerationRequest request = makeRequest(std::move(prompt));
+        GuidedDecodingParams params;
+        params.type = GuideType::kJsonObject;
+        request.requests.front().guidedDecoding = params;
+        return request;
+    };
+    RequestHandle plain = engine.submit(makeRequest("a"));
+    ASSERT_TRUE(waitUntil([&] { return engine.resident() > 0; }));
+    RequestHandle firstGuided = engine.submit(guidedRequest("b"));
+    RequestHandle secondGuided = engine.submit(guidedRequest("c"));
+    gate.open();
+
+    EXPECT_NO_THROW(plain.get());
+    EXPECT_NO_THROW(firstGuided.get());
+    EXPECT_NO_THROW(secondGuided.get());
+    EXPECT_EQ(script.admissionsIntoRunning.load(), 2) << "both constrained requests joined the running session";
+    EXPECT_EQ(script.sessions.load(), 1);
+    EXPECT_EQ(engine.metrics().admittedMidFlight, 2U);
+    EXPECT_EQ(engine.metrics().stallsGuided, 0U);
+    EXPECT_EQ(engine.metrics().stallsExclusive, 0U);
 }
 
 TEST(RequestEngineTests, AdmissionRefusalIsTheHeadsAlone)

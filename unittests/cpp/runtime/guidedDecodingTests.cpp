@@ -736,6 +736,40 @@ TEST_F(GuidedDecoderTest, CompactSlotsMovesMatchersWithTheirRequests)
     EXPECT_FALSE(decoder.advance(1, 4)) << "new slot 1 should reject 'a'";
 }
 
+//! A seated prefill exchanges its row with row zero and back; the matchers must follow both ways, with their
+//! grammar state.
+TEST_F(GuidedDecoderTest, SwapSlotsExchangesMatchersAndIsItsOwnInverse)
+{
+    rt::GuidedDecoder decoder;
+    initDecoder(decoder, 3);
+    std::string failReason;
+    ASSERT_TRUE(decoder.prepareSlot(2, makeGuide(rt::GuideType::kEbnf, R"(root ::= "a" "b")"), failReason))
+        << failReason;
+    ASSERT_TRUE(decoder.advance(2, 4)) << "'a' opens slot 2's grammar";
+
+    decoder.swapSlots(0, 2);
+    EXPECT_TRUE(decoder.hasGrammar(0));
+    EXPECT_FALSE(decoder.hasGrammar(2));
+    EXPECT_FALSE(decoder.advance(0, 4)) << "the matcher moved with its state: 'a' is already consumed";
+
+    decoder.swapSlots(0, 2);
+    EXPECT_FALSE(decoder.hasGrammar(0));
+    EXPECT_TRUE(decoder.hasGrammar(2));
+}
+
+//! A refused admission gives back its own row's matcher and leaves the residents' alone.
+TEST_F(GuidedDecoderTest, ReleaseSlotDropsOnlyThatMatcher)
+{
+    rt::GuidedDecoder decoder;
+    initDecoder(decoder, 2);
+    std::string failReason;
+    ASSERT_TRUE(decoder.prepareSlot(0, makeGuide(rt::GuideType::kJsonObject, ""), failReason)) << failReason;
+    ASSERT_TRUE(decoder.prepareSlot(1, makeGuide(rt::GuideType::kJsonObject, ""), failReason)) << failReason;
+    decoder.releaseSlot(1);
+    EXPECT_TRUE(decoder.hasGrammar(0));
+    EXPECT_FALSE(decoder.hasGrammar(1));
+}
+
 TEST_F(GuidedDecoderTest, ResetDropsEveryMatcher)
 {
     rt::GuidedDecoder decoder;

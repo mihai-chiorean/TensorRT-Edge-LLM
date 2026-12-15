@@ -254,9 +254,9 @@ public:
     //! session untouched.
     //!
     //! An exclusive resident (see exclusiveResident()) keeps the single-cohort steps even under compact
-    //! execution -- a guided sequence, media under a visual-token pruner, media whose token layout only its
-    //! encoder determines -- so its prompt step must cover its whole uncommitted prompt in one plan of
-    //! its own; admission bounds that prompt by S_in.
+    //! execution -- a guided sequence in a compact session, media under a visual-token pruner, media whose token
+    //! layout only its encoder determines -- so its prompt step must cover its whole uncommitted prompt in one plan
+    //! of its own; admission bounds that prompt by S_in.
     //!
     //! A result with ok == false means the runtime could not run the step; every resident's
     //! outcome is then the caller's to publish (it will not arrive through a later result), and
@@ -297,9 +297,9 @@ public:
     //! True while a resident requires the session to itself (see admit()).
     virtual bool exclusiveResident() const noexcept = 0;
 
-    //! Whether @p request would require the session to itself: a grammar-constrained request, media
-    //! under an active visual-token pruner, or, in a compact session, media whose token layout only
-    //! its encoder determines. Pure; the caller asks before deciding to admit.
+    //! Whether @p request would require the session to itself: media under an active visual-token pruner, a
+    //! grammar-constrained request that gets jump-forward, or, in a compact session, any grammar-constrained request
+    //! or media whose token layout only its encoder determines. Pure; the caller asks before deciding to admit.
     virtual bool requiresExclusiveAdmission(LLMGenerationRequest const& request) const noexcept = 0;
 
     //! Whether @p request would run on a decoder that takes one set of sampling parameters per batch -- the
@@ -437,7 +437,10 @@ private:
     StepResult executeDecodeInResidentOrder(std::vector<ScheduledSequenceDescriptor> const& plan);
     //! The media stage of admit(): stage the reserved slot's media, or give the reservation back and rethrow. A
     //! failure on the device is rethrown as SessionLostError.
-    void stageMediaOrRelease(LLMRankRuntime::GenerationSession::AdmissionIntent& intent);
+    //! @p guidedRow is the row whose matcher the admission compiled, released with the reservation; -1 for none.
+    void stageMediaOrRelease(LLMRankRuntime::GenerationSession::AdmissionIntent& intent, int32_t guidedRow);
+    //! Whether @p request's sequence would run with jump-forward in this session.
+    bool jumpsForward(LLMGenerationRequest const& request) const noexcept;
     //! The prompt-incomplete resident @p ref names, or end().
     std::vector<PendingAdmission>::iterator findPending(ResidentRef ref);
     //! The execution row of live resident @p ref, or -1.

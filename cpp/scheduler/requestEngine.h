@@ -134,7 +134,8 @@ struct EngineMetrics
     //! Step boundaries at which the queue head could not be admitted, by reason. High stall counts
     //! quantify the cost of FCFS head blocking under a mixed workload.
     //! - incompatible: its batch-wide parameters differ from the residents' (BatchCompatibility).
-    //! - guided: it is grammar-constrained, or a constrained resident holds the session.
+    //! - guided: it is grammar-constrained in a session that serves such a request alone (compact
+    //!   execution), or a constrained resident holds such a session.
     //! - exclusive: it needs the session to itself for another reason (media under a visual-token
     //!   pruner), or such a resident holds the session.
     //! - noCapacity: the runtime refused the admission as transient pressure (no free pages).

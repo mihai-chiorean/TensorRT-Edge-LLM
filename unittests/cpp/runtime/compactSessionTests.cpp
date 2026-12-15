@@ -524,6 +524,32 @@ TEST_F(CompactHybridSessionTest, SubsetStepsLeaveOtherResidentsUntouched)
 // Then each invalid plan is refused before anything moves, the cancellations included; the valid plan retires P and Q
 //      as cancelled without running P's chunk, and A decodes alone in a phase-3 step on the decode profile, reported
 //      as not compact
+// Given a compact session, whose compact steps sample without grammar masks
+// When a grammar-constrained request is offered, first beside a plain resident and then into the emptied session
+// Then it is exclusive: refused beside the resident, and once admitted alone it holds the session to itself
+TEST_F(CompactSessionTest, AGuidedRequestRunsAlone)
+{
+    auto runtime = makeRuntimeOver(makeCompactFake(makeCompactVanillaConfig()));
+    auto session = openCompactSession(runtime);
+    CompactDriver driver(*session);
+    rt::LLMGenerationRequest guided = makeTokenizedRequest({42, 43});
+    guided.requests.front().guidedDecoding = rt::GuidedDecodingParams{rt::GuideType::kRegex, "[b-z]+"};
+    EXPECT_TRUE(session->requiresExclusiveAdmission(guided));
+
+    rt::ResidentRef const a = driver.admit(makeTokenizedRequest({40, 41}), 1);
+    EXPECT_THROW(session->admit(guided, 2), std::runtime_error);
+    EXPECT_EQ(session->residents().size(), 1U);
+    ASSERT_TRUE(driver.run({driver.rest(a)}).ok);
+    driver.drain();
+    ASSERT_TRUE(session->idle());
+
+    rt::ResidentRef const g = driver.admit(guided, 3);
+    EXPECT_TRUE(session->exclusiveResident());
+    ASSERT_TRUE(driver.run({driver.rest(g)}).ok);
+    driver.drain();
+    EXPECT_TRUE(session->idle());
+}
+
 TEST_F(CompactSessionTest, RefusesPlansBreakingCompactRules)
 {
     auto engine = makeCompactFake(makeCompactVanillaConfig());

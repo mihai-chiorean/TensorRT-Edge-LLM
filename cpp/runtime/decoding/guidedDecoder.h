@@ -93,10 +93,17 @@ public:
     //! Drop every matcher.
     void reset();
 
+    //! Drop one slot's matcher, leaving the others where they are.
+    void releaseSlot(int32_t slot) noexcept;
+
     //! Reindex per-slot state after a batch eviction. `batchMapping[i]` is the new index
     //! of old slot `i`, or -1 when it was evicted. Must run with the same mapping, and at
     //! the same point, as the DecodingInferenceContext vectors.
     void compactSlots(std::vector<int32_t> const& batchMapping);
+
+    //! Exchange two slots' matchers. Must run wherever DecodingInferenceContext exchanges the
+    //! same two execution rows, and again where it restores them.
+    void swapSlots(int32_t a, int32_t b);
 
     bool hasAnyGrammar() const noexcept;
     bool hasGrammar(int32_t slot) const noexcept;
