@@ -206,6 +206,10 @@ TEST(BatchCompatibilityTests, PreprocessingChoicesDoNotBlockBatching)
     other = baseline();
     other.parallelToolCalls = false;
     EXPECT_TRUE(BatchCompatibility::compatible(baseline(), other));
+
+    other = baseline();
+    other.formatSystemPrompt = false;
+    EXPECT_TRUE(BatchCompatibility::compatible(baseline(), other));
 }
 
 TEST(BatchCompatibilityTests, SchedulingFieldsDoNotBlockBatching)

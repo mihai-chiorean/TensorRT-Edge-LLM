@@ -1960,6 +1960,9 @@ class LLM:
         request.tool_choice = _convert_tool_choice_to_cpp(
             self._rt, tool_config)
         request.parallel_tool_calls = tool_config.parallel_tool_calls
+        # The server never reads formatted_system_prompt; skipping it saves a
+        # second template render per request.
+        request.format_system_prompt = False
         request.disable_spec_decode = params.disable_spec_decode
         # Under in-flight batching the adapter is batch-wide: requests that
         # name different adapters (or an adapter and none) wait for each

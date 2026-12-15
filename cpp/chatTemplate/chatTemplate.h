@@ -38,6 +38,8 @@ public:
         std::vector<rt::ToolDefinition> tools;
         rt::ToolChoice toolChoice;
         bool parallelToolCalls{true};
+        //! Fill FormattedRequest::formattedSystemPrompt; it costs a second render of the system message.
+        bool formatSystemPrompt{true};
     };
 
     ChatTemplate();

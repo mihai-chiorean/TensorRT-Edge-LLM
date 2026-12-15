@@ -51,7 +51,7 @@ namespace scheduler
 //!     which each resident's stop check and KV-capacity bound read), the logprobs width and the
 //!     EOS policy (ignoreEos);
 //!   - preprocessing that has already happened by the time a request is admitted, so it cannot
-//!     affect a shared step: chat templating (applyChatTemplate, addGenerationPrompt) and what the
+//!     affect a shared step: chat templating (applyChatTemplate, addGenerationPrompt, formatSystemPrompt) and what the
 //!     template alone consumes -- reasoningEffort, tools, toolChoice and parallelToolCalls (see
 //!     chat_template::ChatTemplate::optionsFrom; nothing past the tokenizer reads them);
 //!   - scheduling hints that order admission but never reach a step: priority.

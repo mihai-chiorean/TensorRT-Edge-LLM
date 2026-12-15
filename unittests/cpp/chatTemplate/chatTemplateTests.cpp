@@ -804,6 +804,30 @@ TEST(ChatTemplateTest, AppliesPreformattedPromptWithoutLoadedTemplate)
     EXPECT_EQ(formatted.formattedCompleteRequest, "preformatted prompt");
 }
 
+TEST(ChatTemplateTest, SkipsSystemPromptRenderWhenNotRequested)
+{
+    // Given a template whose system-only render is a prefix of the complete render.
+    TemporaryTemplate model{{"chat_template.jinja", "{% for m in messages %}<{{ m.content }}>{% endfor %}"}};
+    chat_template::ChatTemplate renderer;
+    ASSERT_TRUE(renderer.load(model.path));
+    rt::LLMGenerationRequest::Request const request{
+        {rt::Message{"system", {{"text", "sys"}}}, rt::Message{"user", {{"text", "hi"}}}}};
+    rt::LLMGenerationRequest generation;
+    generation.formatSystemPrompt = false;
+
+    // When the request does and does not ask for the system prompt.
+    rt::LLMGenerationRequest::FormattedRequest withPrompt;
+    rt::LLMGenerationRequest::FormattedRequest withoutPrompt;
+    withoutPrompt.formattedSystemPrompt = "stale";
+    ASSERT_TRUE(renderer.apply(request, withPrompt, {}));
+    ASSERT_TRUE(renderer.apply(request, withoutPrompt, chat_template::ChatTemplate::optionsFrom(generation)));
+
+    // Then only the field differs: the complete prompt is the same and the system prompt is left empty.
+    EXPECT_EQ(withPrompt.formattedSystemPrompt, "<sys>");
+    EXPECT_EQ(withoutPrompt.formattedSystemPrompt, "");
+    EXPECT_EQ(withoutPrompt.formattedCompleteRequest, withPrompt.formattedCompleteRequest);
+}
+
 TEST(ChatTemplateTest, PrependsBosToGemmaRawPrompt)
 {
     // Given a raw (unformatted) prompt with a system and a user message.

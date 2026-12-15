@@ -436,6 +436,17 @@ def test_generation_request_forwards_ignore_eos():
     assert request.ignore_eos
 
 
+def test_generation_request_skips_the_system_prompt_render():
+    # Given the server's request builder.
+    llm = _request_building_llm()
+
+    # When it builds a native request.
+    request = llm._make_generation_request([], SamplingParams())
+
+    # Then it asks the runtime not to render the system message a second time.
+    assert request.format_system_prompt is False
+
+
 def test_generation_request_carries_penalties_on_its_item():
     """Each penalty reaches the native request item, which the runtime reads
     per sequence."""
