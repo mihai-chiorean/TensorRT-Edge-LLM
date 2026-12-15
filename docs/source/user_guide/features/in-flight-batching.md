@@ -45,9 +45,12 @@ Each request decodes with its own sampling parameters (temperature, top-k,
 top-p, seed, penalties), `max_tokens` and logprobs setting, so requests that
 differ in these join a running batch directly. A request whose thinking mode
 differs from the running requests' waits until they have finished and is then
-admitted on its own terms. Guided decoding is stricter: a guided request waits
-the same way but then runs alone, and nothing joins it until it finishes. The
-`scheduling` counters in `/health` show how often a request had to wait and why
+admitted on its own terms. A guided request (`response_format` or
+`guided_decoding`) joins the running requests like any other, each request held
+to its own grammar, except with compact execution or jump-forward (see the
+support table below): then it waits the same way, runs alone, and nothing joins
+it until it finishes. The `scheduling` counters in `/health` show how often a
+request had to wait and why
 (`stalls_incompatible`, `stalls_guided`, `stalls_no_capacity`).
 
 ## Scheduling Modes
@@ -98,9 +101,9 @@ automatically.
 Compact execution belongs to the deployment, not to the mode. Where it is
 available, `prefillFirst` uses it too: several waiting prompts are processed
 together in prompt-only steps, and decode steps still replay the captured CUDA
-graphs. Only `singleCohort` turns compact execution off on such a deployment. Guided requests,
-media requests under a visual-token pruner and, with compact execution, Nemotron-Omni video
-requests run alone, as described below.
+graphs. Only `singleCohort` turns compact execution off on such a deployment. With compact
+execution, guided requests and Nemotron-Omni video requests run alone, and so do media requests
+under a visual-token pruner on any deployment, as described below.
 
 Compact execution gives the same task accuracy as `singleCohort`, but not
 bit-identical outputs: a step's kernels and floating-point rounding depend on
@@ -243,8 +246,8 @@ requests, when all of these hold:
   top-k, the number of logprobs, `enable_thinking`, whether a sampling seed is
   set, `skip_special_tokens` and the context-cache policies. `max_tokens` and
   penalties may differ.
-- It is not a request that runs alone (guided decoding, or media under a
-  visual-token pruner), and no such request is running.
+- It is not a request that runs alone (guided decoding with compact execution or
+  jump-forward, or media under a visual-token pruner), and no such request is running.
 
 Without a slot, it waits for a running request to finish. With differing
 sampling parameters, or beside a request that runs alone, it waits until every
@@ -290,7 +293,7 @@ error message; they are never silently served one at a time.
 | Text LLM, single device | Served |
 | Vision or audio **input** (VLM, ASR) | Served; media requests join the running requests like any other, and under `mixed` their prompts are chunked. Under a visual-token pruner a media request runs alone, and with compact execution so does a Nemotron-Omni video request |
 | KV cache reuse (`--enable-context-reuse`) | Served; a joining request reuses a published prefix at admission |
-| Guided decoding | Accepted, but never batched: a guided request waits for the running requests to finish, then runs alone, and no other request joins it while it runs |
+| Guided decoding | Served; guided requests share steps with unguided ones and with each other, each held to its own grammar. A guided request waits for the running requests to finish, then runs alone with nothing joining it, in two cases: with compact execution, and when it gets jump-forward (`guided_decoding.jump_forward` on the non-speculative decoder, including `disable_spec_decode` requests). Jump-forward under a speculative decoder stays off with in-flight batching |
 | Audio output (Qwen3-Omni speech, standalone Qwen3-TTS) | Not available. An Omni bundle starts text-only: its speech engines are not loaded and `/v1/audio/speech` or audio output on chat is refused per request. A standalone TTS model refuses the flag at startup |
 | Speculative decoding (MTP, EAGLE, DFlash, DSpark and the rest) | Served, with or without `--enable-context-reuse`. A request with `disable_spec_decode` runs on the default decoder as on the blocking path: it waits for the speculative requests in flight to finish, and batches with other such requests. A speculative request whose temperature, top-p or top-k differ from the running speculative requests' waits for them to finish in the same way; penalties may differ. On a hybrid model (Qwen3.5) with context reuse, a request must set `cache_generated_tokens: false`, as without the flag |
 | Sliding-window attention (SWA) | Served with full-capacity KV storage, selected automatically by the server and Python API before loading executors. The attention window is unchanged. Bounded SWA KV storage is not supported under in-flight batching |

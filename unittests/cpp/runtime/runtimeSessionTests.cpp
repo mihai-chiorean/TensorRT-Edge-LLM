@@ -484,8 +484,8 @@ TEST_F(RuntimeSessionTest, NoGrammarInheritedAcrossSessions)
     ASSERT_EQ(driver.admit(makeTokenizedRequest({42}, 2), 3).status, rt::AdmissionResult::Status::kAdmitted);
     ASSERT_TRUE(driver.context().ok);
     EXPECT_EQ(session->residents().size(), 1U) << "B left; the eviction renumbered the rows";
-    // C seated beside A: with the previous session's grammar still on row zero, this is where a
-    // constrained batch would refuse company.
+    // C seated beside A: with the previous session's grammar still on row zero, the eviction above would
+    // have made it A's, and C's context step would run on A's row under it.
     ASSERT_EQ(driver.admit(makeTokenizedRequest({43}, 2), 4).status, rt::AdmissionResult::Status::kAdmitted);
     ASSERT_TRUE(driver.context().ok);
     ASSERT_TRUE(driver.decode().ok);
@@ -495,8 +495,210 @@ TEST_F(RuntimeSessionTest, NoGrammarInheritedAcrossSessions)
     EXPECT_EQ(driver.outcomes().at(4).outputIds.front(), (std::vector<int32_t>{kEos}));
 }
 
-// Given requests the session never serves, that this deployment cannot take, that must run alone,
-//       or whose batch-wide parameters differ from the residents'
+namespace
+{
+
+constexpr int32_t kGuidedEos = 1; // the tiny tokenizer's <eos>
+
+int32_t letterId(char letter)
+{
+    return letter - 'b' + 3;
+}
+
+rt::LLMGenerationRequest makeRegexRequest(std::vector<int32_t> tokenIds, int64_t maxGenerateLength, char const* regex)
+{
+    rt::LLMGenerationRequest request = makeTokenizedRequest(std::move(tokenIds), maxGenerateLength);
+    request.requests.front().guidedDecoding = rt::GuidedDecodingParams{rt::GuideType::kRegex, regex};
+    return request;
+}
+
+std::vector<int32_t> spelled(std::string const& letters, bool endsWithEos)
+{
+    std::vector<int32_t> ids;
+    for (char const letter : letters)
+    {
+        ids.push_back(letterId(letter));
+    }
+    if (endsWithEos)
+    {
+        ids.push_back(kGuidedEos);
+    }
+    return ids;
+}
+
+} // namespace
+
+// Given a non-compact session with a plain resident U whose engine always prefers 'z'
+// When G, constrained to "bcd", is admitted beside it and both decode
+// Then G is not exclusive (it would be with jump-forward), its context step runs on the projected row with its own
+//      grammar, and every later step constrains G's row alone: G spells "bcd" and ends, while U keeps the engine's 'z'
+TEST_F(RuntimeSessionTest, AGuidedSequenceJoinsAPlainResident)
+{
+    using ::testing::_;
+    int32_t const z = letterId('z');
+    auto engine = makeEngine();
+    auto& mock = *engine;
+    {
+        ::testing::InSequence forwardOrder;
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // U's context step
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // G's context step, projected onto row zero
+        EXPECT_CALL(mock, execute(_)).Times(3).WillRepeatedly(emit({z, z}));
+    }
+    auto artifacts = makeVanillaArtifacts(mModelDir, std::move(engine), mStream);
+    rt::LLMInferenceRuntime runtime{
+        std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+    std::unique_ptr<rt::RuntimeSession> session = runtime.openSession(mStream);
+    ASSERT_NE(session, nullptr);
+    SessionDriver driver(*session);
+
+    rt::LLMGenerationRequest const guided = makeRegexRequest({41}, 8, "bcd");
+    EXPECT_FALSE(session->requiresExclusiveAdmission(guided));
+    // A jump-forward catch-up step would run its neighbours' rows as context chunks.
+    rt::LLMGenerationRequest jumping = guided;
+    jumping.requests.front().guidedDecoding->jumpForward = true;
+    EXPECT_TRUE(session->requiresExclusiveAdmission(jumping));
+    ASSERT_EQ(driver.admit(makeTokenizedRequest({40}, 4), 1).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    ASSERT_EQ(driver.admit(guided, 2).status, rt::AdmissionResult::Status::kAdmitted);
+    EXPECT_FALSE(session->exclusiveResident());
+    ASSERT_TRUE(driver.context().ok);
+    for (int32_t step = 0; step < 3; ++step)
+    {
+        ASSERT_TRUE(driver.decode().ok) << "step " << step;
+    }
+    EXPECT_TRUE(session->idle());
+    EXPECT_EQ(driver.outcomes().at(1).outputIds.front(), spelled("zzzz", false));
+    EXPECT_EQ(driver.outcomes().at(2).outputIds.front(), spelled("bcd", true));
+    EXPECT_EQ(driver.outcomes().at(2).finishReasons.front(), rt::FinishReason::kEndId);
+}
+
+// Given a non-compact session with G, constrained to "bcd", resident on row zero
+// When plain U is admitted beside it (its context step exchanges rows zero and one), G finishes first, and U then
+//      decodes alone on the row the eviction moved it to
+// Then U's context step is not constrained by G's grammar, G's matcher follows G through the exchange and back,
+//      and U is never constrained afterwards: G spells "bcd" and U the engine's 'z' throughout
+TEST_F(RuntimeSessionTest, APlainSequenceJoinsAGuidedResident)
+{
+    using ::testing::_;
+    int32_t const z = letterId('z');
+    auto engine = makeEngine();
+    auto& mock = *engine;
+    {
+        ::testing::InSequence forwardOrder;
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // G's context step
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // U's context step, U exchanged onto row zero
+        EXPECT_CALL(mock, execute(_)).Times(3).WillRepeatedly(emit({z, z}));
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // U alone, compacted onto row zero
+    }
+    auto artifacts = makeVanillaArtifacts(mModelDir, std::move(engine), mStream);
+    rt::LLMInferenceRuntime runtime{
+        std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+    std::unique_ptr<rt::RuntimeSession> session = runtime.openSession(mStream);
+    ASSERT_NE(session, nullptr);
+    SessionDriver driver(*session);
+
+    ASSERT_EQ(driver.admit(makeRegexRequest({40}, 8, "bcd"), 1).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    EXPECT_FALSE(session->exclusiveResident());
+    ASSERT_EQ(driver.admit(makeTokenizedRequest({41}, 5), 2).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    for (int32_t step = 0; step < 4; ++step)
+    {
+        ASSERT_TRUE(driver.decode().ok) << "step " << step;
+    }
+    EXPECT_TRUE(session->idle());
+    EXPECT_EQ(driver.outcomes().at(1).outputIds.front(), spelled("bcd", true));
+    EXPECT_EQ(driver.outcomes().at(2).outputIds.front(), spelled("zzzzz", false));
+}
+
+// Given a non-compact session with G1, constrained to "bcd", resident
+// When a request whose regex does not compile is offered beside it, and then G2, constrained to "efg", is admitted
+// Then the refusal releases only the refused request's matcher, and each resident is held to its own grammar for the
+//      rest of the run: G1 spells "bcd" and G2 "efg"
+TEST_F(RuntimeSessionTest, TwoGuidedSequencesKeepTheirOwnGrammars)
+{
+    using ::testing::_;
+    int32_t const z = letterId('z');
+    auto engine = makeEngine();
+    auto& mock = *engine;
+    {
+        ::testing::InSequence forwardOrder;
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // G1's context step
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z})); // G2's context step
+        EXPECT_CALL(mock, execute(_)).Times(3).WillRepeatedly(emit({z, z}));
+    }
+    auto artifacts = makeVanillaArtifacts(mModelDir, std::move(engine), mStream);
+    rt::LLMInferenceRuntime runtime{
+        std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+    std::unique_ptr<rt::RuntimeSession> session = runtime.openSession(mStream);
+    ASSERT_NE(session, nullptr);
+    SessionDriver driver(*session);
+
+    ASSERT_EQ(driver.admit(makeRegexRequest({40}, 8, "bcd"), 1).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    EXPECT_THROW(session->admit(makeRegexRequest({42}, 8, "(b"), 3), std::runtime_error);
+    EXPECT_EQ(session->residents().size(), 1U);
+    ASSERT_EQ(driver.admit(makeRegexRequest({41}, 8, "efg"), 2).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    for (int32_t step = 0; step < 3; ++step)
+    {
+        ASSERT_TRUE(driver.decode().ok) << "step " << step;
+    }
+    EXPECT_TRUE(session->idle());
+    EXPECT_EQ(driver.outcomes().at(1).outputIds.front(), spelled("bcd", true));
+    EXPECT_EQ(driver.outcomes().at(2).outputIds.front(), spelled("efg", true));
+}
+
+// Given a non-compact session whose rows are all taken by plain residents
+// When a guided request is offered
+// Then it gets the same retryable capacity refusal as a plain one, the residents finish untouched, and the guided
+//      request is served once the session has room
+TEST_F(RuntimeSessionTest, AFullSessionRefusesAGuidedRequestForCapacity)
+{
+    using ::testing::_;
+    int32_t const z = letterId('z');
+    auto engine = makeEngine();
+    auto& mock = *engine;
+    {
+        ::testing::InSequence forwardOrder;
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z}));    // U1's context step
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z}));    // U2's context step
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z, z})); // both decode their last token
+        EXPECT_CALL(mock, execute(_)).WillOnce(emit({z}));    // G's context step, alone
+        EXPECT_CALL(mock, execute(_)).Times(3).WillRepeatedly(emit({z}));
+    }
+    auto artifacts = makeVanillaArtifacts(mModelDir, std::move(engine), mStream);
+    rt::LLMInferenceRuntime runtime{
+        std::move(artifacts), mModelDir.string(), /*multimodalEngineDir=*/"", {}, std::nullopt, mStream};
+    std::unique_ptr<rt::RuntimeSession> session = runtime.openSession(mStream);
+    ASSERT_NE(session, nullptr);
+    SessionDriver driver(*session);
+
+    ASSERT_EQ(driver.admit(makeTokenizedRequest({40}, 2), 1).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    ASSERT_EQ(driver.admit(makeTokenizedRequest({41}, 2), 2).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    ASSERT_EQ(session->residents().size(), static_cast<size_t>(kMaxBatchSize));
+    EXPECT_EQ(session->admit(makeTokenizedRequest({42}, 2), 3).status, rt::AdmissionResult::Status::kNoCapacity);
+    EXPECT_EQ(session->admit(makeRegexRequest({42}, 8, "bcd"), 3).status, rt::AdmissionResult::Status::kNoCapacity);
+    EXPECT_EQ(session->residents().size(), static_cast<size_t>(kMaxBatchSize));
+    ASSERT_TRUE(driver.decode().ok);
+    EXPECT_TRUE(session->idle());
+    EXPECT_EQ(driver.outcomes().at(1).outputIds.front(), spelled("zz", false));
+    EXPECT_EQ(driver.outcomes().at(2).outputIds.front(), spelled("zz", false));
+
+    ASSERT_EQ(driver.admit(makeRegexRequest({42}, 8, "bcd"), 3).status, rt::AdmissionResult::Status::kAdmitted);
+    ASSERT_TRUE(driver.context().ok);
+    for (int32_t step = 0; step < 3; ++step)
+    {
+        ASSERT_TRUE(driver.decode().ok) << "step " << step;
+    }
+    EXPECT_TRUE(session->idle());
+    EXPECT_EQ(driver.outcomes().at(3).outputIds.front(), spelled("bcd", true));
+}
+
+// Given requests the session never serves, that this deployment cannot take, or whose batch-wide
+//       parameters differ from the residents'
 // When they are offered
 // Then admission refuses them without modifying the session, with the same distinctions the
 //      scheduler's own gate draws (permanent versus runtime-reported), the input-length marker
@@ -551,16 +753,10 @@ TEST_F(RuntimeSessionTest, RefusesWhatItDoesNotServe)
     ASSERT_TRUE(driver.context().ok);
     EXPECT_TRUE(session->idle());
 
-    // A grammar-constrained request is exclusive: offered beside a resident it is refused, and the
-    // resident is untouched.
-    rt::LLMGenerationRequest guided = makeTokenizedRequest({42}, 2);
-    guided.requests.front().guidedDecoding = rt::GuidedDecodingParams{rt::GuideType::kJsonObject, ""};
-    EXPECT_TRUE(session->requiresExclusiveAdmission(guided));
     EXPECT_FALSE(session->requiresExclusiveAdmission(makeTokenizedRequest({42}, 2)));
     ASSERT_EQ(driver.admit(makeTokenizedRequest({41}, 2), 10).status, rt::AdmissionResult::Status::kAdmitted);
     ASSERT_TRUE(driver.context().ok);
-    EXPECT_THROW(session->admit(guided, 11), std::runtime_error);
-    // So is a request whose batch-wide settings differ from the residents': the caller's
+    // A request whose batch-wide settings differ from the residents' is refused: the caller's
     // compatibility gate should have kept them apart, and the session fails loudly at the seam.
     // Sampling, seed, budget and logprobs width are each sequence's own and take no part in it.
     rt::LLMGenerationRequest thinking = makeTokenizedRequest({42}, 2);

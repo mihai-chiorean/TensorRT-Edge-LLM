@@ -276,8 +276,8 @@ resident table's ledger (prompt length, committed positions, whether the final c
    the first prompt in order always gets a chunk: a plan over residents is never empty and never
    consists of the decode rows of only some residents.
 
-Exclusive residents (a guided request, media under a visual-token pruner, media whose token
-layout only its encoder determines) keep single-cohort steps inside a compact session, whose
+Exclusive residents (a guided request in a compact session, media under a visual-token pruner, media whose
+token layout only its encoder determines) keep single-cohort steps inside a compact session, whose
 context step accepts only the whole uncommitted prompt. The planner meets that contract without
 knowing about them: an exclusive resident is alone in the session, so a step has no decode row,
 its cap is S_in and its budget T_max, and admission already bounds the uncommitted prompt by S_in,
@@ -452,10 +452,10 @@ image content digests, encoders) synchronizes between steps, not inside one.
   single-cohort steps: `auto` resolves to `prefillFirst` without compact execution and `mixed`
   fails at startup with that reason. Every later session of the runtime keeps that result. A setup that leaves
   the stream in error makes `RankRuntimeSession::open` throw instead.
-- Media under a visual-token pruner and grammar-constrained (guided) requests are exclusive
-  residents that keep single-cohort steps on a compact deployment: the pruner gates on an empty
-  base KV and runs a whole-prompt prefill, and the guided decoder's matchers follow execution
-  rows.
+- Media under a visual-token pruner and, on a compact deployment, grammar-constrained (guided)
+  requests (guided requests with jump-forward on any deployment) are exclusive residents that keep
+  single-cohort steps: the pruner gates on an empty base KV and runs a whole-prompt prefill, and a
+  compact step samples through row-set sampling, which applies no grammar mask.
 - Media whose token layout only its encoder determines (`MultimodalRunner::tokenLayoutNeedsEncoder`)
   is an exclusive resident with single-cohort steps on a compact deployment too, its encoder run
   at admission as on a deployment without compact execution. A Nemotron-Omni video is such media:
@@ -533,7 +533,7 @@ before executors capture their KV geometry; runtime assembly rejects a mismatch.
 | Sampling parameters, seed, `max_tokens` or logprobs width that differ from the residents' | served | Each sequence carries its own settings (`DecodingInferenceContext` per-slot vectors). Sampling runs the top-k kernels once over every row that uses top-k (greedy rows as top-k 1) and the top-p kernels once over the rest, each row reading its own parameters (`sampleRows` in `cpp/sampler/sampling.h`), so the launch count does not depend on how parameters interleave; every row draws its randomness from its own seed, so a sequence's tokens do not depend on who shares its batch. Only `enableThinking` and `proposalSampling` remain batch-wide. |
 | Temperature, top-p or top-k that differ from the residents' on a speculative deployment | waits | A speculative decoder takes one set of sampling parameters per batch, and the sampling parameters select the decoder (see [Speculative decoding](#speculative-decoding)). The head waits until the session is empty; seeds, budgets and logprobs widths remain per sequence. |
 | `disableSpecDecode` on a speculative deployment | waits | The sequence runs on the default decoder with the blocking path's sampling and never shares a step with speculative sequences: the head waits until the session is empty, and opt-out sequences batch with each other. A speculative head behind them waits in turn. |
-| Guided decoding (grammar / JSON) | exclusive | The `GuidedDecoder`'s matchers are numbered by execution row and the seated prefill's row swap does not cover them; a constrained sequence runs as the session's only row, with single-cohort steps even on a compact deployment. |
+| Guided decoding (grammar / JSON) | served (single-cohort sessions); exclusive (compact sessions, and with jump-forward) | See [Guided decoding](#guided-decoding). |
 | `priority` | served | Ordering under `schedulingPolicy=priority`; ignored with one warning under `fcfs`. Not a batch-compatibility field. |
 | Media under an active visual-token pruner | exclusive | Pruning gates on an empty base KV; a sequence seated beside residents would silently skip it. It runs a whole-prompt prefill with single-cohort steps even on a compact deployment. |
 | Nemotron-Omni video, compact deployment | exclusive | Its token layout comes from the encoder (EVS), so it cannot be laid out before its slot is reserved; it runs its encoder at admission and a whole-prompt prefill with single-cohort steps. Served like other media without compact execution. |
@@ -665,6 +665,42 @@ that cancel the channel directly, and counts as a cancel too. Under compact exec
 top of every step checks every resident, so a request cancelled between prompt chunks is
 retired before its next chunk runs.
 
+## Guided decoding
+
+The `GuidedDecoder` holds one grammar matcher per execution row, under the numbering of the
+`DecodingInferenceContext` per-row vectors, and every decoder already asks each row whether it
+has a grammar (`GuidedDecoder::hasGrammar`): a row without one gets no mask (its
+`rowNeedsMask` flag stays 0, so `applyTokenBitmask` leaves its logits untouched) and is never
+advanced. `DecodingInferenceContext::hasGuidedDecoding` only says that some row has a grammar,
+which gates the per-step host work. A constrained sequence therefore shares a single-cohort
+step with any other resident, constrained or not, provided its matcher moves with its row:
+
+| Row move | Where | Matchers |
+|---|---|---|
+| Admission appends the row | `RankRuntimeSession::admit` | The grammar is compiled into the row the seat will append (`activeBatchSize` before the seat) before anything is reserved; every refusal after that releases that row's matcher alone (`GuidedDecoder::releaseSlot`), and the seat checks that it landed on that row. |
+| The seated prefill exchanges the row with row zero and back | `LLMRankRuntime::prefillSlotInPlace` | `GuidedDecoder::swapSlots(0, row)` with `DecodingInferenceContext::swapExecutionRows` and again in the projection guard. During the projection `hasGuidedDecoding` is the admitted row's own, so an unconstrained admission prefills exactly as it would beside unconstrained residents. |
+| Eviction compacts the rows | `LLMRankRuntime::performBatchEvict` | `GuidedDecoder::compactSlots` with the same mapping, then `hasGuidedDecoding` is recomputed. |
+
+Keying matchers by resident handle would be the alternative; it would change the slot index
+every decoder passes to the `GuidedDecoder` (mask fill, draft-tree walk, advance, jump-forward)
+and add a row-to-handle lookup on each of those per-row calls, while the per-row numbering
+already has to be kept in step with the same three moves for every other per-row field.
+
+What stays as it was:
+
+- In a compact session a guided request is still exclusive (`requiresExclusiveAdmission`) and
+  keeps single-cohort steps: compact steps sample through row-set sampling
+  (`enqueueSamplingForRows`), which takes no grammar mask.
+- Jump-forward is refused for a speculative decoder under in-flight batching
+  (`JumpForwardRefusal::kSpeculativeInFlightBatching`), so such a guided request shares steps
+  without it. A guided request that does get jump-forward (the vanilla decoder, including a
+  `disableSpecDecode` request on a speculative deployment) is exclusive
+  (`RankRuntimeSession::jumpsForward`): its catch-up step runs every row as a context chunk,
+  which would change how its neighbours' rows are computed.
+- A guided request's `jumpForward` flag and its guide are per sequence, so
+  `BatchCompatibility` does not compare them; `stallsGuided` counts only the stalls behind the
+  exclusive guided requests above.
+
 ## Speculative decoding
 
 A speculative deployment runs one speculative round per decode step over every resident. The
@@ -728,7 +764,8 @@ The remaining work is ordered by runtime dependency on the session:
 6. Speculative decoding under IFB, beyond single-cohort steps: speculative rows in compact
    steps, chunked draft prefill, per-sequence sampling with rejection sampling, and a per-step
    draft length chosen by batch size.
-7. Guided decoding beside other residents: matchers keyed by resident handle.
+7. Guided decoding in compact steps: grammar masks in row-set sampling, so a constrained
+   sequence can share a compact step.
 8. Tensor parallelism under IFB: broadcast each step to thread-launched ranks, then carry the
    same stream over MPI.
 9. Recovery by recomputation after other step failures: a refused compact step already requeues

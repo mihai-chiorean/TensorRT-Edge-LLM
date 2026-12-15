@@ -2579,12 +2579,6 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
         "prefillSlotInPlace: a reused prefix requires the context cache that leased its pages.");
     ELLM_CHECK(!mDeployment.base.isDiffusionBackbone,
         "prefillSlotInPlace: the diffusion prefill contract differs and has not been carried over.");
-    // The GuidedDecoder's matchers are numbered by execution row and the row swap below does not
-    // move them, so a constrained sequence runs only as the batch's sole row -- where the swap is
-    // the identity and its matcher stays on row zero.
-    ELLM_CHECK(!context.hasGuidedDecoding || context.activeBatchSize == 1,
-        "prefillSlotInPlace: a grammar-constrained batch cannot take an admission beside its resident.");
-
     int32_t const fullBatch = context.activeBatchSize;
     ELLM_CHECK(context.committedLengths[static_cast<size_t>(row)] == prefillStart,
         "The admitted sequence's committed length does not match its reserved prefix.");
@@ -2622,11 +2616,17 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
         check::check(mPipelineIO->mropeActiveCosSin.reshape(shape), "Active MRope scratch reshape failed.");
     }
 
+    // The matchers are numbered by execution row like the context's per-row state, so they swap with it; the
+    // projected batch is constrained exactly when the admitted sequence is.
+    bool const savedHasGuidedDecoding = context.hasGuidedDecoding;
     context.swapExecutionRows(0, row);
+    mGuidedDecoder.swapSlots(0, row);
     size_t swappedManagers = 0;
     struct ProjectionGuard
     {
         DecodingInferenceContext& context;
+        GuidedDecoder& guidedDecoder;
+        bool savedHasGuidedDecoding;
         std::vector<std::unique_ptr<HybridCacheManager>> const& cacheManagers;
         size_t cacheCount;
         size_t const& swappedManagers;
@@ -2638,6 +2638,8 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
         ~ProjectionGuard() noexcept
         {
             context.activeBatchSize = fullBatch;
+            context.hasGuidedDecoding = savedHasGuidedDecoding;
+            guidedDecoder.swapSlots(0, row);
             for (size_t cacheIndex = 0; cacheIndex < cacheCount; ++cacheIndex)
             {
                 cacheManagers[cacheIndex]->restoreActiveBatchSize(fullBatch);
@@ -2660,8 +2662,9 @@ bool LLMRankRuntime::prefillSlotInPlace(DecodingInferenceContext& context, Decod
             context.audioEmbeddings = std::move(savedAudio);
             context.deepstackFeatures = std::move(savedDeepstack);
         }
-    } projection{context, cacheManagers, cacheCount, swappedManagers, row, fullBatch, std::move(savedVisual),
-        std::move(savedAudio), std::move(savedDeepstack)};
+    } projection{context, mGuidedDecoder, savedHasGuidedDecoding, cacheManagers, cacheCount, swappedManagers, row,
+        fullBatch, std::move(savedVisual), std::move(savedAudio), std::move(savedDeepstack)};
+    context.hasGuidedDecoding = mGuidedDecoder.hasGrammar(0);
     for (size_t cacheIndex = 0; cacheIndex < cacheCount; ++cacheIndex)
     {
         cacheManagers[cacheIndex]->swapExecutionRows(0, row, context.stream);

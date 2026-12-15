@@ -34,6 +34,7 @@
 #include <cstring>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <utility>
 
 #include <xgrammar/xgrammar.h>
 
@@ -882,6 +883,25 @@ bool GuidedDecoder::prepareSlot(int32_t slot, GuidedDecodingParams const& params
 void GuidedDecoder::reset()
 {
     std::fill(mImpl->slots.begin(), mImpl->slots.end(), std::nullopt);
+}
+
+void GuidedDecoder::releaseSlot(int32_t slot) noexcept
+{
+    if (slot >= 0 && slot < static_cast<int32_t>(mImpl->slots.size()))
+    {
+        mImpl->slots[static_cast<size_t>(slot)].reset();
+    }
+}
+
+void GuidedDecoder::swapSlots(int32_t a, int32_t b)
+{
+    auto const count = static_cast<int32_t>(mImpl->slots.size());
+    if (a == b || a < 0 || b < 0 || a >= count || b >= count)
+    {
+        return;
+    }
+    std::swap(mImpl->slots[static_cast<size_t>(a)], mImpl->slots[static_cast<size_t>(b)]);
+    std::swap(mImpl->warnedUnmappable[static_cast<size_t>(a)], mImpl->warnedUnmappable[static_cast<size_t>(b)]);
 }
 
 void GuidedDecoder::compactSlots(std::vector<int32_t> const& batchMapping)

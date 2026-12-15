@@ -435,7 +435,11 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     }
 
     bool const guided = hasGuidedDecoding(request);
-    ELLM_CHECK(!guided || idle(), "admit: a grammar-constrained request is admitted only into an empty session.");
+    // A compact step samples without the grammar masks, so a compact session keeps a constrained sequence alone and on
+    // single-cohort steps.
+    bool const guidedAlone = guided && mCompact;
+    ELLM_CHECK(!guidedAlone || idle(),
+        "admit: a grammar-constrained request is admitted only into an empty session on a compact deployment.");
 
     BatchWideParameters const batchWide = batchWideParametersFor(request);
     if (!idle())
@@ -494,7 +498,9 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
             + " exceeds engine max_kv_cache_capacity " + std::to_string(base.maxKVCacheCapacity)
             + " (rebuild engine with a larger --maxKVCacheCapacity)");
     }
-    bool const exclusive = guided || intent.seed.requiresExclusiveSession;
+    // A jump-forward sequence's catch-up step runs every row as a context chunk, so it would change how its neighbours'
+    // rows are computed.
+    bool const exclusive = guidedAlone || intent.seed.jumpForward || intent.seed.requiresExclusiveSession;
     bool const singleCohort = intent.seed.requiresExclusiveSession;
     ELLM_CHECK(!exclusive || idle(), "admit: this request is admitted only into an empty session.");
 
@@ -510,18 +516,26 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
         latchBatchWide(batchWide);
     }
 
-    // A grammar is compiled before anything is reserved: the constrained sequence is alone in the
-    // session, so it will own slot zero, and a compile failure then rejects with nothing to unwind.
+    // A grammar is compiled before anything is reserved, into the row the seat appends, so a compile failure rejects
+    // with nothing to unwind. Every exit below that leaves the sequence unseated releases that row's matcher alone:
+    // the residents' matchers stay where they are.
+    // A full session has no row to append, so it gives reserveAdmission's capacity refusal before the compile.
+    if (guided && mContext.activeBatchSize >= mRuntime.maxBatchSize())
+    {
+        return AdmissionResult{AdmissionResult::Status::kNoCapacity, {}, {}, promptLength, 0};
+    }
+    int32_t const guidedRow = guided ? mContext.activeBatchSize : -1;
     if (guided)
     {
+        ELLM_CHECK(
+            !mRuntime.mGuidedDecoder.hasGrammar(guidedRow), "admit: the row a seat appends still holds a grammar.");
         std::vector<int32_t> const reasoningStartIds = reasoningStartMarkers(*mRuntime.mTokenizer);
         std::vector<int32_t> const reasoningEndIds = reasoningEndMarkers(*mRuntime.mTokenizer);
         intent.seed.guidedReasoningEnded = reasoningClosedInPrompt(
             intent.seed.promptTokenIds, reasoningStartIds, reasoningEndIds, request.enableThinking);
         auto const& guide = *request.requests.front().guidedDecoding;
         std::string failReason;
-        mRuntime.mGuidedDecoder.reset();
-        if (!mRuntime.mGuidedDecoder.prepareSlot(/*slot=*/0, guide, failReason))
+        if (!mRuntime.mGuidedDecoder.prepareSlot(guidedRow, guide, failReason))
         {
             throw std::runtime_error(
                 std::string("Failed to compile the ") + guideTypeName(guide.type) + " guide: " + failReason);
@@ -540,13 +554,13 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     }
     catch (std::exception const& error)
     {
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         throw SessionLostError(
             std::string("the admission reservation failed and left the session's state unknown: ") + error.what());
     }
     catch (...)
     {
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         throw SessionLostError(
             "the admission reservation failed with an unknown error and left the session's state unknown");
     }
@@ -555,10 +569,10 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     case AdmitDecision::kAdmitted:
     case AdmitDecision::kOverlongPrefill: break;
     case AdmitDecision::kNoCapacity:
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         return AdmissionResult{AdmissionResult::Status::kNoCapacity, {}, {}, promptLength, 0};
     case AdmitDecision::kFailed:
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         return AdmissionResult{AdmissionResult::Status::kRejected, {}, "reservation failed", promptLength, 0};
     }
 
@@ -573,7 +587,7 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
         {
             mSession->releaseReservation(intent);
         }
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         LOG_ERROR(
             "Prefill length after context reuse (%d) exceeds engine max input length (%d). Rebuild the engine with "
             "a larger --maxInputLen.",
@@ -586,12 +600,12 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     if (capture != nullptr && promptLength > capture->window->getShape()[0])
     {
         mSession->releaseReservation(intent);
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         throw std::invalid_argument("The prompt's " + std::to_string(promptLength)
             + " tokens do not fit the capture window's " + std::to_string(capture->window->getShape()[0]) + " rows.");
     }
 
-    stageMediaOrRelease(intent);
+    stageMediaOrRelease(intent, guidedRow);
 
     // The sequence's results file under its resident slot: unique among live sequences, and every
     // finished result is taken out at the step that files it, so the slot is free to be the key
@@ -609,12 +623,12 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     }
     catch (std::exception const& error)
     {
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         return AdmissionResult{AdmissionResult::Status::kRejected, {}, error.what(), promptLength, 0};
     }
     catch (...)
     {
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         return AdmissionResult{AdmissionResult::Status::kRejected, {},
             "seating the sequence failed with an unknown error", promptLength, 0};
     }
@@ -628,7 +642,8 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     }
     if (guided)
     {
-        ELLM_CHECK(row == 0, "admit: a grammar-constrained sequence must own row zero.");
+        ELLM_CHECK(
+            row == guidedRow, "admit: a grammar-constrained sequence must be seated on the row its grammar holds.");
         mContext.hasGuidedDecoding = true;
     }
     mExclusiveResident = exclusive;
@@ -642,7 +657,8 @@ AdmissionResult RankRuntimeSession::admitSequence(LLMGenerationRequest const& re
     return AdmissionResult{AdmissionResult::Status::kAdmitted, ref, {}, promptLength, prefillStart};
 }
 
-void RankRuntimeSession::stageMediaOrRelease(LLMRankRuntime::GenerationSession::AdmissionIntent& intent)
+void RankRuntimeSession::stageMediaOrRelease(
+    LLMRankRuntime::GenerationSession::AdmissionIntent& intent, int32_t guidedRow)
 {
     std::exception_ptr failure;
     std::optional<std::string> deviceFailure;
@@ -666,7 +682,7 @@ void RankRuntimeSession::stageMediaOrRelease(LLMRankRuntime::GenerationSession::
     if (!deviceFailure.has_value())
     {
         mSession->releaseReservation(intent);
-        mRuntime.mGuidedDecoder.reset();
+        mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
         std::rethrow_exception(failure);
     }
     try
@@ -677,7 +693,7 @@ void RankRuntimeSession::stageMediaOrRelease(LLMRankRuntime::GenerationSession::
     {
         // The device failure is the one to report.
     }
-    mRuntime.mGuidedDecoder.reset();
+    mRuntime.mGuidedDecoder.releaseSlot(guidedRow);
     throw SessionLostError(
         "staging the admission's media failed on the device and left the session's state unknown: " + *deviceFailure);
 }
@@ -1112,7 +1128,7 @@ bool RankRuntimeSession::exclusiveResident() const noexcept
 
 bool RankRuntimeSession::requiresExclusiveAdmission(LLMGenerationRequest const& request) const noexcept
 {
-    if (hasGuidedDecoding(request))
+    if (hasGuidedDecoding(request) && (mCompact || jumpsForward(request)))
     {
         return true;
     }
@@ -1127,6 +1143,18 @@ bool RankRuntimeSession::requiresExclusiveAdmission(LLMGenerationRequest const& 
     return std::any_of(request.requests.begin(), request.requests.end(), [](LLMGenerationRequest::Request const& item) {
         return !item.imageBuffers.empty() || !item.audioBuffers.empty();
     });
+}
+
+bool RankRuntimeSession::jumpsForward(LLMGenerationRequest const& request) const noexcept
+{
+    // buildAdmissionIntent's decision for SlotSeed::jumpForward, made before the request is admitted.
+    if (request.requests.empty() || !request.requests.front().guidedDecoding.has_value())
+    {
+        return false;
+    }
+    return mRuntime.jumpForwardRequested(*request.requests.front().guidedDecoding,
+        mRuntime.mDecoderRegistry->select(request),
+        shouldUseNonGreedySampling(request.temperature, request.topK, request.topP), /*inFlightBatching=*/true);
 }
 
 bool RankRuntimeSession::requiresUniformSampling(LLMGenerationRequest const& request) const noexcept
