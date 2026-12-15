@@ -3362,7 +3362,7 @@ def _convert_messages_to_cpp(rt_module, messages: List[Dict[str, Any]]):
 
 def _convert_tools_to_cpp(rt_module, tool_config: ToolConfig):
     """Convert validated OpenAI function tools to the native render contract."""
-    if tool_config.tool_choice == "none":
+    if tool_config.render_tool_choice == "none":
         return []
     result = []
     for raw_tool in tool_config.tools:
@@ -3389,7 +3389,7 @@ def _convert_tool_choice_to_cpp(rt_module, tool_config: ToolConfig):
         "required": rt_module.ToolChoiceMode.REQUIRED,
         "function": rt_module.ToolChoiceMode.FUNCTION,
     }
-    choice.mode = modes[tool_config.tool_choice]
+    choice.mode = modes[tool_config.render_tool_choice]
     choice.function_name = tool_config.forced_name or ""
     return choice
 

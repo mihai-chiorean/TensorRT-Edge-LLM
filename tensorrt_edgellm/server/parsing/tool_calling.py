@@ -36,21 +36,54 @@ logger = logging.getLogger("edgellm.server.parsing")
 
 @dataclass
 class ToolConfig:
+    """Validated tool fields of one request.
+
+    ``tools`` are rendered into the chat template. ``known_tools`` are never
+    rendered (the model is expected to know them already, e.g. from a LoRA
+    adapter) but their calls are parsed, typed and authorized exactly like
+    calls to ``tools``.
+    """
+
     tools: List[Dict[str, Any]] = field(default_factory=list)
     tool_choice: str = "none"
     forced_name: Optional[str] = None
     parallel_tool_calls: bool = True
+    known_tools: List[Dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def callable_tools(self) -> List[Dict[str, Any]]:
+        return self.tools + self.known_tools
 
     @property
     def parse_output(self) -> bool:
-        return bool(self.tools) and self.tool_choice != "none"
+        return bool(self.callable_tools) and self.tool_choice != "none"
+
+    @property
+    def render_tool_choice(self) -> str:
+        """The ``tool_choice`` mode the chat template sees.
+
+        Must not depend on ``known_tools``, so that the prompt (and its
+        prefix-cache key) is a function of the rendered ``tools`` only.
+        """
+        if self.tool_choice == "auto" and not self.tools:
+            return "none"
+        return self.tool_choice
 
     @property
     def names(self) -> set[str]:
         return {
             tool["function"]["name"]
-            for tool in self.tools if isinstance(tool.get("function"), dict)
+            for tool in self.callable_tools
+            if isinstance(tool.get("function"), dict)
         }
+
+
+class ToolRequestError(ValueError):
+    """Invalid tool fields in a request; ``param`` names the request field."""
+
+    def __init__(self, message: str, param: str = "tools") -> None:
+        super().__init__(message)
+        self.param = param
 
 
 @dataclass
@@ -97,24 +130,43 @@ def validate_tool_request(
     tools: Optional[Sequence[Dict[str, Any]]] = None,
     tool_choice: Optional[Union[str, Dict[str, Any]]] = None,
     parallel_tool_calls: bool = True,
+    known_tools: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> ToolConfig:
-    """Validate OpenAI-style tool fields and message links."""
-    if tools is None:
-        tool_list: List[Dict[str, Any]] = []
-    elif isinstance(tools, list):
-        tool_list = list(tools)
-    else:
-        raise ValueError("'tools' must be an array")
+    """Validate OpenAI-style tool fields and message links.
+
+    Raises ToolRequestError (a ValueError) whose ``param`` is ``known_tools``
+    for problems in that field and ``tools`` otherwise.
+    """
+    tool_list = _tool_array(tools, "tools")
+    known_list = _tool_array(known_tools, "known_tools")
 
     names = _validate_tools(tool_list)
-    choice, forced_name = _validate_tool_choice(tool_choice, names, tool_list)
+    known_names = _validate_tools(known_list, "known_tools")
+    both = sorted(names & known_names)
+    if both:
+        raise ToolRequestError(
+            "Tool names in both 'tools' and 'known_tools': " + ", ".join(both),
+            param="known_tools")
+    choice, forced_name = _validate_tool_choice(tool_choice,
+                                                names | known_names,
+                                                tool_list + known_list)
     _validate_tool_messages(messages)
     if not isinstance(parallel_tool_calls, bool):
-        raise ValueError("'parallel_tool_calls' must be a boolean")
+        raise ToolRequestError("'parallel_tool_calls' must be a boolean")
     return ToolConfig(tools=tool_list,
                       tool_choice=choice,
                       forced_name=forced_name,
-                      parallel_tool_calls=parallel_tool_calls)
+                      parallel_tool_calls=parallel_tool_calls,
+                      known_tools=known_list)
+
+
+def _tool_array(value: Optional[Sequence[Dict[str, Any]]],
+                param: str) -> List[Dict[str, Any]]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return list(value)
+    raise ToolRequestError(f"'{param}' must be an array", param=param)
 
 
 def parse_assistant_output(
@@ -199,33 +251,36 @@ def inject_tool_requirement(
     return result
 
 
-def _validate_tools(tools: Sequence[Dict[str, Any]]) -> set[str]:
+def _validate_tools(tools: Sequence[Dict[str, Any]],
+                    param: str = "tools") -> set[str]:
     names: set[str] = set()
+
+    def fail(message: str) -> ToolRequestError:
+        return ToolRequestError(message, param=param)
+
     for idx, tool in enumerate(tools):
         if not isinstance(tool, dict):
-            raise ValueError(f"tools[{idx}] must be an object")
+            raise fail(f"{param}[{idx}] must be an object")
         if tool.get("type") != "function":
-            raise ValueError(f"tools[{idx}].type must be 'function'")
+            raise fail(f"{param}[{idx}].type must be 'function'")
         function = tool.get("function")
         if not isinstance(function, dict):
-            raise ValueError(f"tools[{idx}].function must be an object")
+            raise fail(f"{param}[{idx}].function must be an object")
         name = function.get("name")
         if not isinstance(name, str) or not name:
-            raise ValueError(f"tools[{idx}].function.name must be a string")
+            raise fail(f"{param}[{idx}].function.name must be a string")
         if name in names:
-            raise ValueError(f"Duplicate tool name: {name}")
+            raise fail(f"Duplicate tool name: {name}")
         names.add(name)
         desc = function.get("description")
         if desc is not None and not isinstance(desc, str):
-            raise ValueError(
-                f"tools[{idx}].function.description must be a string")
+            raise fail(f"{param}[{idx}].function.description must be a string")
         params = function.get("parameters")
         if params is not None and not isinstance(params, dict):
-            raise ValueError(
-                f"tools[{idx}].function.parameters must be an object")
+            raise fail(f"{param}[{idx}].function.parameters must be an object")
         strict = function.get("strict")
         if strict is not None and not isinstance(strict, bool):
-            raise ValueError(f"tools[{idx}].function.strict must be a bool")
+            raise fail(f"{param}[{idx}].function.strict must be a bool")
     return names
 
 
@@ -1794,7 +1849,7 @@ def _call_from_dict(data: Dict[str, Any],
 
 def _param_types_for(name: str, tool_config: ToolConfig) -> Dict[str, str]:
     """Map each parameter name -> its JSON-schema ``type`` for the named function."""
-    for tool in tool_config.tools:
+    for tool in tool_config.callable_tools:
         fn = tool.get("function") if isinstance(tool, dict) else None
         if isinstance(fn, dict) and fn.get("name") == name:
             props = (fn.get("parameters") or {}).get("properties")

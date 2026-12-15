@@ -4630,3 +4630,180 @@ def test_gemma_raw_prompt_that_opens_a_thought(tmp_path):
     assert reasoning == "Maybe " + _GEMMA_CALL
     assert content == "" and calls == [] and errors == []
     assert finish == ["length"]
+
+
+def _counter_tool():
+    return {
+        "type": "function",
+        "function": {
+            "name": "set_counter",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "value": {
+                        "type": "integer"
+                    }
+                },
+            },
+        },
+    }
+
+
+def _known_body(placement, **extra):
+    """Same two tools, either declared (``tools``) or known (``known_tools``)."""
+    body = {"messages": [{"role": "user", "content": "Count"}]}
+    tools = [_gemma_tool(), _counter_tool()]
+    if placement == "declared":
+        body["tools"] = tools
+    elif placement == "known":
+        body["known_tools"] = tools
+    elif placement == "split":
+        body["tools"], body["known_tools"] = tools[:1], tools[1:]
+    body.update(extra)
+    return body
+
+
+@pytest.mark.parametrize("placement", ["declared", "known", "split"])
+def test_known_tool_call_is_accepted_and_typed(tmp_path, placement):
+    client, llm = _gemma_client(tmp_path)
+    _gemma_complete_with(
+        llm, "<|tool_call>call:set_counter{value:3}"
+        "<tool_call|>")
+    response = client.post("/v1/chat/completions", json=_known_body(placement))
+    assert response.status_code == 200, response.text
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    call = choice["message"]["tool_calls"][0]["function"]
+    assert call["name"] == "set_counter"
+    assert json.loads(call["arguments"]) == {"value": 3}
+    assert llm.last_sampling_params.skip_special_tokens is False
+
+
+@pytest.mark.parametrize("placement", ["declared", "known", "split"])
+def test_known_tool_call_streams_and_is_typed(tmp_path, placement):
+    client, llm = _gemma_client(tmp_path)
+    _gemma_stream_with(
+        llm,
+        ["Sure. <|tool_call>call:set_cou", "nter{value:", "3}<tool_call|>"])
+    response = client.post("/v1/chat/completions",
+                           json=_known_body(placement, stream=True))
+    assert response.status_code == 200, response.text
+    _, content, calls, finish, errors = _stream_parts(response)
+    assert content == "Sure. " and errors == []
+    assert calls[0][0]["function"]["name"] == "set_counter"
+    assert json.loads(calls[1][0]["function"]["arguments"]) == {"value": 3}
+    assert finish == ["tool_calls"]
+
+
+@pytest.mark.parametrize(("output", "reason"), [
+    ("<|tool_call>call:unknown{value:3}<tool_call|>", "unauthorized"),
+    ("<|tool_call>call:set_counter{value:three}<tool_call|>", "malformed"),
+])
+@pytest.mark.parametrize("placement", ["declared", "known"])
+def test_failed_known_tool_call_reports_like_a_declared_one(
+        tmp_path, placement, output, reason):
+    client, llm = _gemma_client(tmp_path)
+    _gemma_complete_with(llm, output)
+    response = client.post("/v1/chat/completions", json=_known_body(placement))
+    assert response.status_code == 502
+    assert response.json()["error"] == {
+        "message": "The model generated an invalid tool call.",
+        "type": "tool_protocol_error",
+        "param": None,
+        "code": "invalid_tool_call",
+        "reason": reason,
+    }
+
+    _gemma_stream_with(llm, [output])
+    streamed = client.post("/v1/chat/completions",
+                           json=_known_body(placement, stream=True))
+    _, _, calls, finish, errors = _stream_parts(streamed)
+    assert calls == [] and finish == ["error"]
+    assert [e["error"]["reason"] for e in errors] == [reason]
+    assert errors[0]["error"]["code"] == "invalid_tool_call"
+
+
+def test_known_only_request_renders_no_declarations(client_and_llm):
+    client, llm = client_and_llm
+    response = client.post("/v1/chat/completions",
+                           json={
+                               "messages": [{
+                                   "role": "user",
+                                   "content": "Weather?"
+                               }],
+                               "known_tools": [_tool()],
+                           })
+    assert response.status_code == 200, response.text
+    config = llm.last_request_options["tool_config"]
+    assert config.tools == [] and config.parse_output
+    assert config.render_tool_choice == "none"
+    assert llm.last_sampling_params.skip_special_tokens is False
+    assert response.json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize("known", [None, []])
+def test_requests_without_known_tools_are_unchanged(client_and_llm, known):
+    client, llm = client_and_llm
+    for tools in ([], [_tool()]):
+        body = {"messages": [{"role": "user", "content": "Weather?"}]}
+        if tools:
+            body["tools"] = tools
+        if known is not None:
+            body["known_tools"] = known
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        config = llm.last_request_options["tool_config"]
+        assert config.known_tools == []
+        assert config.tools == tools
+        assert config.render_tool_choice == ("auto" if tools else "none")
+        assert config.parse_output == bool(tools)
+        assert llm.last_sampling_params.skip_special_tokens is not bool(tools)
+
+
+@pytest.mark.parametrize(("body", "message"), [
+    ({
+        "tools": [_tool()],
+        "known_tools": [_tool()]
+    }, "both 'tools' and 'known_tools': get_weather"),
+    ({
+        "known_tools": [{
+            "type": "retrieval"
+        }]
+    }, "known_tools[0].type must be 'function'"),
+])
+def test_invalid_known_tools_are_rejected_with_400(client_and_llm, body,
+                                                   message):
+    client, llm = client_and_llm
+    body["messages"] = [{"role": "user", "content": "Weather?"}]
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "known_tools"
+    assert message in error["message"]
+    assert llm.prepare_count == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_known_tools_leave_usage_reporting_unchanged(client_and_llm, stream):
+    client, llm = client_and_llm
+    llm.next_reused = 5
+    usages = []
+    for field in ("tools", "known_tools"):
+        body = {
+            "messages": [{
+                "role": "user",
+                "content": "Weather?"
+            }],
+            field: [_tool()],
+        }
+        if stream:
+            body.update(stream=True, stream_options={"include_usage": True})
+        response = client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200, response.text
+        usages.append(
+            next(p["usage"] for p in _sse_payloads(response)
+                 if p.get("usage")) if stream else response.json()["usage"])
+    assert usages[0] == usages[1]
+    assert usages[1]["prompt_tokens"] == 7
+    assert usages[1]["prompt_tokens_details"] == {"cached_tokens": 5}
