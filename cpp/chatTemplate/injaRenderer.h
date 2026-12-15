@@ -22,6 +22,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace trt_edgellm::chat_template
 {
@@ -40,6 +41,8 @@ public:
 
     void load(std::filesystem::path const& templatePath);
     std::string render(Json const& data) const;
+    //! Macros whose calls are memoized across renders; see InjaMacroMemo.
+    std::vector<std::string> memoizedMacros() const;
     bool expectsContentBlocks() const noexcept;
     bool supportsDeveloperRole() const noexcept;
 

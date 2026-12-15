@@ -29,6 +29,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/promptCacheMode.h"
+#include "encodeCache.h"
 #include "preTokenizer.h"
 #include "runtime/llmRuntimeUtils.h"
 #include "runtime/streaming.h"
@@ -58,13 +60,15 @@ struct textPartition
     /*!
      * @brief Constructor for special token partition
      * @param _token Token ID for the special token
+     * @param _offset Offset of the token's text in the partitioned string
+     * @param _length Length of the token's text
      */
-    textPartition(Rank _token) noexcept
+    textPartition(Rank _token, int _offset = 0, int _length = 0) noexcept
         : type(TEXT_PART_SPECIAL_TOKEN)
         , token(_token)
         , rawText(_dummy)
-        , offset(0)
-        , length(0)
+        , offset(_offset)
+        , length(_length)
     {
     }
 
@@ -90,7 +94,7 @@ struct textPartition
     Rank const token;           //!< Token ID (valid when type is TEXT_PART_SPECIAL_TOKEN)
     std::string const _dummy;   //!< Dummy string for special token partitions
     std::string const& rawText; //!< Reference to raw text (valid when type is TEXT_PART_RAW_TEXT)
-    int const offset;           //!< Offset into rawText
+    int const offset;           //!< Offset of the partition in the partitioned string
     int const length;           //!< Length of the partition
 };
 
@@ -366,6 +370,14 @@ protected:
     bool partitionSpecialTokens(std::string const& text, std::forward_list<textPartition>& partitions) const noexcept;
 
     /**
+     * @brief Encode partitions [first, end) of @p text, appending ids to @p output and each partition's end to
+     *        @p idEnds, counted from @p base
+     * @return false if a partition fails to encode
+     */
+    bool encodePartitions(std::string const& text, std::vector<PartitionSpan> const& spans, size_t first, size_t base,
+        std::vector<Rank>& output, std::vector<size_t>& idEnds) const;
+
+    /**
      * @brief Add BOS token if configured
      * @param tokens Token vector to modify
      */
@@ -409,6 +421,9 @@ protected:
     // ByteFallback: whether to convert <0xNN> pieces back to raw bytes during decode.
     // Set when tokenizer.json decoder contains a "ByteFallback" step (SentencePiece-style).
     bool mByteFallbackDecode{false};
+
+    PromptCacheMode mEncodeCacheMode{PromptCacheMode::kOff};
+    std::unique_ptr<EncodeCache> mEncodeCache; //!< Recent long encodings; see EncodeCache
 
     // State
     bool mInitialized; //!< Whether tokenizer is initialized

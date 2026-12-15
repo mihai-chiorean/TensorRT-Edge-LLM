@@ -19,9 +19,15 @@
 
 #include <inja/inja.hpp>
 
+#include <set>
+#include <string>
+
 namespace trt_edgellm::chat_template
 {
 
 void registerInjaCallbacks(inja::Environment& environment);
+
+//! The registered callbacks whose result depends only on their arguments.
+std::set<std::string> pureInjaCallbackNames();
 
 } // namespace trt_edgellm::chat_template
