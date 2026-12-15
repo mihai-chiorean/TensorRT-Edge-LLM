@@ -248,6 +248,9 @@ struct LLMGenerationRequest
     std::vector<ToolDefinition> tools; //!< Tools available to this request batch
     ToolChoice toolChoice;             //!< Requested tool selection mode
     bool parallelToolCalls{true};      //!< Whether the model may emit parallel calls
+    //! Also render the leading system message alone into FormattedRequest::formattedSystemPrompt. The runtime does
+    //! not read that field; a caller that does not inspect it can turn this off to skip the extra template render.
+    bool formatSystemPrompt{true};
     // Disable speculative decoding for this request when the loaded engine contract supports vanilla fallback. A
     // runtime session serves it per sequence: the sequence shares speculative steps but commits no draft token.
     bool disableSpecDecode{false};

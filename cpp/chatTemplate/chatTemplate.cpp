@@ -711,7 +711,9 @@ public:
                 };
                 formattedRequest.formattedCompleteRequest = withBos(renderRaw(request));
                 formattedRequest.formattedSystemPrompt
-                    = request.messages.front().role == "system" ? withBos(textContent(request.messages.front())) : "";
+                    = options.formatSystemPrompt && request.messages.front().role == "system"
+                    ? withBos(textContent(request.messages.front()))
+                    : "";
                 return true;
             }
             if (mMode == Mode::kUninitialized)
@@ -779,7 +781,7 @@ public:
 
             formattedRequest.formattedCompleteRequest = render(*messages, options.addGenerationPrompt);
             formattedRequest.formattedSystemPrompt.clear();
-            if (messages->front().role == "system")
+            if (options.formatSystemPrompt && messages->front().role == "system")
             {
                 if (mMode == Mode::kManual && mManualFamily == "qwen3_asr")
                 {
@@ -850,6 +852,7 @@ ChatTemplate::Options ChatTemplate::optionsFrom(rt::LLMGenerationRequest const& 
     options.tools = request.tools;
     options.toolChoice = request.toolChoice;
     options.parallelToolCalls = request.parallelToolCalls;
+    options.formatSystemPrompt = request.formatSystemPrompt;
     return options;
 }
 
