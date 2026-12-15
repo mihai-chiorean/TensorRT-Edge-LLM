@@ -18,8 +18,10 @@
 #include "injaRenderer.h"
 
 #include "injaCallbacks.h"
+#include "injaMacroMemo.h"
 
 #include "common/inputLimits.h"
+#include "common/promptCacheMode.h"
 
 #include <algorithm>
 #include <cctype>
@@ -116,6 +118,13 @@ public:
         mExpectsContentBlocks = detectContentBlocks(mTemplate.content);
         mSupportsDeveloperRole = mTemplate.content.find("\"developer\"") != std::string::npos
             || mTemplate.content.find("'developer'") != std::string::npos;
+        PromptCacheMode const cacheMode = promptCacheModeFromEnvironment();
+        mMacroMemo.reset();
+        if (cacheMode != PromptCacheMode::kOff)
+        {
+            mMacroMemo = std::make_unique<InjaMacroMemo>(
+                mTemplate, pureInjaCallbackNames(), cacheMode == PromptCacheMode::kVerify);
+        }
         mLoaded = true;
     }
 
@@ -125,7 +134,16 @@ public:
         {
             throw std::runtime_error("Inja chat template is not loaded");
         }
-        return mEnvironment->render(mTemplate, data);
+        if (mMacroMemo == nullptr)
+        {
+            return mEnvironment->render(mTemplate, data);
+        }
+        return mEnvironment->render(mTemplate, data, mMacroMemo.get());
+    }
+
+    std::vector<std::string> memoizedMacros() const
+    {
+        return mMacroMemo == nullptr ? std::vector<std::string>{} : mMacroMemo->memoizedMacros();
     }
 
     bool expectsContentBlocks() const noexcept
@@ -141,6 +159,7 @@ public:
 private:
     std::unique_ptr<inja::Environment> mEnvironment;
     inja::Template mTemplate;
+    std::unique_ptr<InjaMacroMemo> mMacroMemo;
     bool mLoaded{false};
     bool mExpectsContentBlocks{false};
     bool mSupportsDeveloperRole{false};
@@ -163,6 +182,11 @@ void InjaRenderer::load(std::filesystem::path const& templatePath)
 std::string InjaRenderer::render(Json const& data) const
 {
     return mImpl->render(data);
+}
+
+std::vector<std::string> InjaRenderer::memoizedMacros() const
+{
+    return mImpl->memoizedMacros();
 }
 
 bool InjaRenderer::expectsContentBlocks() const noexcept

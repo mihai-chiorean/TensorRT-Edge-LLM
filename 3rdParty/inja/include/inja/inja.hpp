@@ -2737,6 +2737,28 @@ inline std::string htmlescape(const std::string& data) {
 }
 
 /*!
+ * \brief Stores the output of macro calls between renders.
+ *
+ * The renderer consults it only for a macro call made outside every other macro body, and only
+ * for a macro that memoizes() approves for the current input. Approval must guarantee that the
+ * macro's output depends on nothing but its definition and the call's argument names and values
+ * as long as every parameter is bound. A nested call with an undefined argument unbinds a
+ * parameter, so the renderer does not store a call during which that happened.
+ */
+class MacroMemo {
+public:
+  virtual ~MacroMemo() = default;
+  virtual bool memoizes(const MacroStatementNode& macro, const json& data_input) const = 0;
+  //! Builds the lookup key; false when an argument cannot be keyed exactly.
+  virtual bool make_key(const MacroStatementNode& macro, const std::vector<std::string>& argument_names,
+                        const std::vector<json>& arguments, std::string& key) const = 0;
+  virtual bool find(const std::string& key, std::string& output) = 0;
+  virtual void store(std::string key, const std::string& output) = 0;
+  //! When true, a hit is rendered anyway and must equal the remembered output.
+  virtual bool verifies() const { return false; }
+};
+
+/*!
  * \brief Class for rendering a Template with data.
  */
 class Renderer : public NodeVisitor {
@@ -2770,6 +2792,10 @@ class Renderer : public NodeVisitor {
   bool break_rendering {false};
   enum class LoopControl { None, Break, Continue };
   LoopControl loop_control {LoopControl::None};
+
+  MacroMemo* macro_memo {nullptr};
+  size_t macro_depth {0};
+  bool memo_tainted {false};
 
 public:
   static constexpr std::string_view object_order_key {"__edgellm_internal_key_order__"};
@@ -3503,8 +3529,29 @@ private:
         arguments.push_back(argument == nullptr ? json(nullptr) : *argument);
       }
 
+      const bool all_defined = std::all_of(argument_defined.begin(), argument_defined.end(), [](bool defined) { return defined; });
+      if (macro_depth > 0 && !all_defined) {
+        memo_tainted = true;
+      }
+      std::string memo_key;
+      const bool memoized = macro_memo != nullptr && macro_depth == 0 && all_defined && macro_memo->memoizes(macro, *data_input) &&
+                            macro_memo->make_key(macro, node.argument_names, arguments, memo_key);
+      std::string cached;
+      bool hit = false;
+      if (memoized) {
+        memo_tainted = false;
+        hit = macro_memo->find(memo_key, cached);
+        if (hit && !macro_memo->verifies()) {
+          make_result(std::move(cached));
+          break;
+        }
+      }
+
       begin_scope();
       bool scope_active = true;
+      // Defaults are evaluated inside the call, so a nested call they make must taint it like one in the body.
+      ++macro_depth;
+      bool depth_active = true;
       std::vector<bool> bound(macro.parameters.size(), false);
       size_t next_positional = 0;
       try {
@@ -3552,10 +3599,21 @@ private:
           throw;
         }
         output_stream = previous_output;
+        --macro_depth;
+        depth_active = false;
         end_scope();
         scope_active = false;
+        if (hit && !memo_tainted && output.str() != cached) {
+          throw_renderer_error("memoized output of macro '" + node.name + "' differs from its render", node);
+        }
+        if (memoized && !hit && !memo_tainted) {
+          macro_memo->store(std::move(memo_key), output.str());
+        }
         make_result(output.str());
       } catch (...) {
+        if (depth_active) {
+          --macro_depth;
+        }
         if (scope_active) {
           end_scope();
         }
@@ -3827,6 +3885,10 @@ public:
   explicit Renderer(const RenderConfig& config, const TemplateStorage& template_storage, const FunctionStorage& function_storage)
       : config(config), template_storage(template_storage), function_storage(function_storage) {}
 
+  void set_macro_memo(MacroMemo* memo) {
+    macro_memo = memo;
+  }
+
   void render_to(std::ostream& os, const Template& tmpl, const json& data, json* loop_data = nullptr) {
     output_stream = &os;
     current_template = &tmpl;
@@ -3993,6 +4055,14 @@ public:
   std::ostream& render_to(std::ostream& os, const Template& tmpl, const json& data) {
     Renderer(render_config, template_storage, function_storage).render_to(os, tmpl, data);
     return os;
+  }
+
+  std::string render(const Template& tmpl, const json& data, MacroMemo* memo) {
+    std::stringstream os;
+    Renderer renderer(render_config, template_storage, function_storage);
+    renderer.set_macro_memo(memo);
+    renderer.render_to(os, tmpl, data);
+    return os.str();
   }
 
   std::ostream& render_to(std::ostream& os, const std::string_view input, const json& data) {

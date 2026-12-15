@@ -67,6 +67,7 @@ bool Tokenizer::loadFromHF(std::filesystem::path const& modelDir)
 
     // Reset state
     mInitialized = false;
+    mEncodeCache.reset();
     mPreTokenizer.reset();
     mTokenEncoder.reset();
     mSpecialTokensEncoder.clear();
@@ -140,6 +141,11 @@ bool Tokenizer::loadFromHF(std::filesystem::path const& modelDir)
     // Pre-initialize Unicode lookup tables to avoid first-call latency during encode
     unicodeCptFlags(0);
 
+    mEncodeCacheMode = promptCacheModeFromEnvironment();
+    if (mEncodeCacheMode != PromptCacheMode::kOff)
+    {
+        mEncodeCache = std::make_unique<EncodeCache>();
+    }
     mInitialized = true;
     LOG_INFO("Successfully loaded tokenizer from %s (vocab_size=%d)", modelDir.c_str(), mNumVocab);
     return true;
@@ -684,53 +690,39 @@ std::vector<Rank> Tokenizer::encode(std::string const& text, bool addBos, bool a
             return {};
         }
 
-        // Process each partition
+        std::vector<PartitionSpan> spans;
         for (auto const& part : partitions)
         {
-            if (part.type == TEXT_PART_SPECIAL_TOKEN)
-            {
-                output.push_back(part.token);
-            }
-            else
-            {
-                // Process raw text partition
-                std::string piece = part.rawText.substr(part.offset, part.length);
+            spans.push_back(
+                PartitionSpan{part.offset, part.length, part.type == TEXT_PART_SPECIAL_TOKEN ? part.token : Rank{-1}});
+        }
 
-                // Apply normalizer replacements (e.g., space -> ▁ for SentencePiece-style tokenizers)
-                for (auto const& [pattern, replacement] : mNormalizerReplacements)
+        size_t const base = output.size();
+        std::vector<size_t> idEnds;
+        idEnds.reserve(spans.size());
+        bool const cached = mEncodeCache != nullptr && text.size() >= EncodeCache::kMinTextBytes
+            && text.size() <= EncodeCache::kMaxTextBytes;
+        size_t const reused = cached ? mEncodeCache->reuse(text, spans, output, idEnds) : 0;
+        if (!encodePartitions(text, spans, reused, base, output, idEnds))
+        {
+            return {};
+        }
+        if (cached)
+        {
+            if (reused > 0 && mEncodeCacheMode == PromptCacheMode::kVerify)
+            {
+                std::vector<Rank> uncached;
+                std::vector<size_t> uncachedEnds;
+                if (!encodePartitions(text, spans, 0, 0, uncached, uncachedEnds)
+                    || !std::equal(uncached.begin(), uncached.end(), output.begin() + static_cast<std::ptrdiff_t>(base),
+                        output.end()))
                 {
-                    std::string::size_type pos = 0;
-                    while ((pos = piece.find(pattern, pos)) != std::string::npos)
-                    {
-                        piece.replace(pos, pattern.size(), replacement);
-                        pos += replacement.size();
-                    }
-                }
-
-                // Process through pretokenizer
-                std::vector<std::string> pieces;
-                try
-                {
-                    pieces = mPreTokenizer->process(piece);
-                }
-                catch (std::exception const& e)
-                {
-                    LOG_ERROR("Pretokenizer failed: %s", e.what());
+                    LOG_ERROR("Tokenizer prefix reuse changed the encoding of a %zu-byte text.", text.size());
                     return {};
                 }
-
-                // Encode each piece
-                for (auto const& subpiece : pieces)
-                {
-                    std::vector<Rank> pieceTokens;
-                    if (!mTokenEncoder->encode(subpiece, pieceTokens))
-                    {
-                        LOG_ERROR("Failed to encode piece: %s", subpiece.c_str());
-                        return {};
-                    }
-                    output.insert(output.end(), pieceTokens.begin(), pieceTokens.end());
-                }
             }
+            mEncodeCache->remember(text, std::move(spans), std::move(idEnds),
+                std::vector<Rank>(output.begin() + static_cast<std::ptrdiff_t>(base), output.end()));
         }
     }
 
@@ -740,6 +732,58 @@ std::vector<Rank> Tokenizer::encode(std::string const& text, bool addBos, bool a
     }
 
     return output;
+}
+
+bool Tokenizer::encodePartitions(std::string const& text, std::vector<PartitionSpan> const& spans, size_t first,
+    size_t base, std::vector<Rank>& output, std::vector<size_t>& idEnds) const
+{
+    for (size_t index = first; index < spans.size(); ++index)
+    {
+        PartitionSpan const& span = spans[index];
+        if (span.token >= 0)
+        {
+            output.push_back(span.token);
+            idEnds.push_back(output.size() - base);
+            continue;
+        }
+
+        std::string piece = text.substr(static_cast<size_t>(span.offset), static_cast<size_t>(span.length));
+
+        // Apply normalizer replacements (e.g., space -> ▁ for SentencePiece-style tokenizers)
+        for (auto const& [pattern, replacement] : mNormalizerReplacements)
+        {
+            std::string::size_type pos = 0;
+            while ((pos = piece.find(pattern, pos)) != std::string::npos)
+            {
+                piece.replace(pos, pattern.size(), replacement);
+                pos += replacement.size();
+            }
+        }
+
+        std::vector<std::string> pieces;
+        try
+        {
+            pieces = mPreTokenizer->process(piece);
+        }
+        catch (std::exception const& e)
+        {
+            LOG_ERROR("Pretokenizer failed: %s", e.what());
+            return false;
+        }
+
+        for (auto const& subpiece : pieces)
+        {
+            std::vector<Rank> pieceTokens;
+            if (!mTokenEncoder->encode(subpiece, pieceTokens))
+            {
+                LOG_ERROR("Failed to encode piece: %s", subpiece.c_str());
+                return false;
+            }
+            output.insert(output.end(), pieceTokens.begin(), pieceTokens.end());
+        }
+        idEnds.push_back(output.size() - base);
+    }
+    return true;
 }
 
 bool Tokenizer::partitionSpecialTokens(
@@ -784,7 +828,7 @@ bool Tokenizer::partitionSpecialTokens(
                     {
                         tail = partitions.emplace_after(tail, text, offset, match - offset);
                     }
-                    tail = partitions.emplace_after(tail, specialId);
+                    tail = partitions.emplace_after(tail, specialId, match, static_cast<int>(specialToken.length()));
                     partitions.erase_after(tail);
                     if (rightLength <= 0)
                     {

@@ -548,4 +548,12 @@ void registerInjaCallbacks(inja::Environment& environment)
     });
 }
 
+std::set<std::string> pureInjaCallbackNames()
+{
+    // Everything registerInjaCallbacks adds except strftime_now, which reads the clock.
+    return {"tojson", "safe", "string", "trim", "lstrip", "rstrip", "strip", "startswith", "endswith", "split", "get",
+        "items", "list", "fromjson", "reject", "dictsort", "sort", "map", "selectattr", "rejectattr", "unique", "range",
+        "namespace", "raise_exception"};
+}
+
 } // namespace trt_edgellm::chat_template
