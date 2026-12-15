@@ -26,6 +26,7 @@
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <string_view>
 
 using Json = nlohmann::json;
 
@@ -746,68 +747,54 @@ bool Tokenizer::partitionSpecialTokens(
 {
     try
     {
+        std::string_view const view{text};
         for (auto const& [specialToken, specialId] : mSpecialTokensEncoder)
         {
-            for (auto it = partitions.begin(); it != partitions.end(); ++it)
+            // A token that occurs nowhere in the text cannot split any partition.
+            if (specialToken.empty() || view.find(specialToken) == std::string_view::npos)
             {
-                auto& part = (*it);
+                continue;
+            }
 
-                // if part not yet processed
-                if (part.type == TEXT_PART_RAW_TEXT)
+            auto prev = partitions.before_begin();
+            for (auto it = partitions.begin(); it != partitions.end(); prev = it, ++it)
+            {
+                if (it->type != TEXT_PART_RAW_TEXT)
                 {
-                    auto& rawText = part.rawText;
-                    auto baseOffset = part.offset;
-                    auto baseLength = part.length;
-
-                    // find occurrences of specialToken in rawText
-                    while (true)
+                    continue;
+                }
+                int offset = it->offset;
+                int length = it->length;
+                while (true)
+                {
+                    // Only a match that lies wholly inside the partition splits it.
+                    size_t const found
+                        = view.substr(static_cast<size_t>(offset), static_cast<size_t>(length)).find(specialToken);
+                    if (found == std::string_view::npos)
                     {
-                        auto match = rawText.find(specialToken, baseOffset);
-                        if ((match == std::string::npos)
-                            || (static_cast<int>(match + specialToken.length()) > (baseOffset + baseLength)))
-                        {
-                            break;
-                        }
-
-                        auto basePos = std::distance(partitions.begin(), it);
-
-                        // insert left part
-                        if (match > static_cast<size_t>(baseOffset))
-                        {
-                            partitions.emplace_after(it, rawText, baseOffset, match - baseOffset);
-                            ++it;
-                        }
-
-                        // insert special token
-                        partitions.emplace_after(it, specialId);
-                        ++it;
-
-                        // remove original part
-                        if (basePos == 0)
-                        {
-                            partitions.erase_after(partitions.before_begin());
-                        }
-                        else
-                        {
-                            partitions.erase_after(std::next(partitions.begin(), (basePos - 1)));
-                        }
-
-                        // insert right part and continue loop
-                        if (match + specialToken.length() < static_cast<size_t>(baseOffset + baseLength))
-                        {
-                            int rightOffset = match + specialToken.length();
-                            int rightLength = baseLength + baseOffset - (match + specialToken.length());
-                            partitions.emplace_after(it, rawText, rightOffset, rightLength);
-                            ++it;
-
-                            baseOffset = rightOffset;
-                            baseLength = rightLength;
-                        }
-                        else
-                        {
-                            break;
-                        }
+                        break;
                     }
+                    int const match = offset + static_cast<int>(found);
+                    int const rightOffset = match + static_cast<int>(specialToken.length());
+                    int const rightLength = offset + length - rightOffset;
+
+                    // Splice [left] special [right] in place of the partition `it`, which follows `tail`.
+                    auto tail = prev;
+                    if (match > offset)
+                    {
+                        tail = partitions.emplace_after(tail, text, offset, match - offset);
+                    }
+                    tail = partitions.emplace_after(tail, specialId);
+                    partitions.erase_after(tail);
+                    if (rightLength <= 0)
+                    {
+                        it = tail;
+                        break;
+                    }
+                    prev = tail;
+                    it = partitions.emplace_after(tail, text, rightOffset, rightLength);
+                    offset = rightOffset;
+                    length = rightLength;
                 }
             }
         }

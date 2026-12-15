@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 
@@ -184,6 +185,54 @@ TEST(TokenizerSpecialTokenTest, UnknownIdPreservesExistingSkipBehavior)
 
     EXPECT_EQ(tok.decode({0, 4242, 1}, /*skipSpecialTokens=*/true), "ab");
     EXPECT_EQ(tok.decode({0, 4242, 1}, /*skipSpecialTokens=*/false), "");
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(TokenizerSpecialTokenTest, EncodeSplitsTextAtEverySpecialTokenOccurrence)
+{
+    // Given added tokens of which some occur in the text and some do not, when encoding text with added tokens at
+    // the start, at the end, repeated and adjacent, then each occurrence becomes its id and the text between them
+    // is encoded in order.
+    auto const dir = writeConfiguredSentinelTokenizer();
+    tokenizer::Tokenizer tok;
+    ASSERT_TRUE(tok.loadFromHF(dir));
+
+    using Ids = std::vector<tokenizer::Rank>;
+    EXPECT_EQ(tok.encode("ab", /*addBos=*/false), (Ids{0, 1}));
+    EXPECT_EQ(tok.encode("<turn>", /*addBos=*/false), (Ids{15}));
+    EXPECT_EQ(tok.encode("<bos>ab", /*addBos=*/false), (Ids{11, 0, 1}));
+    EXPECT_EQ(tok.encode("ab<eos>", /*addBos=*/false), (Ids{0, 1, 12}));
+    EXPECT_EQ(tok.encode("a<turn>b<turn><turn>a<eos>", /*addBos=*/false), (Ids{0, 15, 1, 15, 15, 0, 12}));
+    EXPECT_EQ(tok.encode("<turn><bos>a<turn>b<pad>ab<turn>", /*addBos=*/false), (Ids{15, 11, 0, 15, 1, 13, 0, 1, 15}));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(TokenizerSpecialTokenTest, EncodeTimeStaysLinearInSpecialTokenOccurrences)
+{
+    // Given a prompt with tens of thousands of added-token occurrences, as a rendered list of tool declarations
+    // has, when encoding it, then the ids are exact and the split does not rescan the text once per partition:
+    // that takes minutes at this size, against milliseconds for one pass per added token.
+    auto const dir = writeConfiguredSentinelTokenizer();
+    tokenizer::Tokenizer tok;
+    ASSERT_TRUE(tok.loadFromHF(dir));
+
+    constexpr int kRepeats = 30000;
+    std::string text;
+    std::vector<tokenizer::Rank> expected;
+    for (int i = 0; i < kRepeats; ++i)
+    {
+        text += "a<turn>b";
+        expected.insert(expected.end(), {0, 15, 1});
+    }
+
+    auto const start = std::chrono::steady_clock::now();
+    auto const encoded = tok.encode(text, /*addBos=*/false);
+    auto const elapsed = std::chrono::steady_clock::now() - start;
+
+    EXPECT_EQ(encoded, expected);
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count(), 5);
 
     std::filesystem::remove_all(dir);
 }
