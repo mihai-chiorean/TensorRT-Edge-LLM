@@ -435,6 +435,11 @@ public:
         return mRuntime->countPromptTokens(request);
     }
 
+    std::vector<std::vector<int32_t>> promptTokenIds(LLMGenerationRequest const& request) const
+    {
+        return mRuntime->promptTokenIds(request);
+    }
+
     bool captureDecodingCudaGraph()
     {
         return mRuntime->captureDecodingCUDAGraph(mStream.get());
@@ -782,6 +787,11 @@ public:
     std::vector<int32_t> countPromptTokens(LLMGenerationRequest const& request) const
     {
         return mTokenizerView->countPromptTokens(request);
+    }
+
+    std::vector<std::vector<int32_t>> promptTokenIds(LLMGenerationRequest const& request) const
+    {
+        return mTokenizerView->promptTokenIds(request);
     }
 
     scheduler::EngineMetrics metrics() const noexcept
@@ -1550,6 +1560,8 @@ NB_MODULE(_edgellm_runtime, m)
         .def("get_speaker_names", &PyLLMRuntime::getSpeakerNames)
         .def("count_prompt_tokens", &PyLLMRuntime::countPromptTokens, py::arg("request"),
             py::call_guard<py::gil_scoped_release>(), "Handle an explicit text token-count request")
+        .def("prompt_token_ids", &PyLLMRuntime::promptTokenIds, py::arg("request"),
+            py::call_guard<py::gil_scoped_release>(), "Prompt token ids of a text request, as inference prepares them")
         .def("capture_decoding_cuda_graph", &PyLLMRuntime::captureDecodingCudaGraph,
             "Capture CUDA graphs for optimized decoding")
         .def("has_draft_model", &PyLLMRuntime::hasDraftModel, "Check if speculative decoding draft model is loaded")
@@ -1753,6 +1765,9 @@ NB_MODULE(_edgellm_runtime, m)
         .def("count_prompt_tokens", &PyRequestEngine::countPromptTokens, py::arg("request"),
             py::call_guard<py::gil_scoped_release>(),
             "Tokenize and count without generating; safe alongside in-flight requests.")
+        .def("prompt_token_ids", &PyRequestEngine::promptTokenIds, py::arg("request"),
+            py::call_guard<py::gil_scoped_release>(),
+            "Prompt token ids without generating; safe alongside in-flight requests.")
         .def("metrics", &PyRequestEngine::metrics,
             "Scheduling counters: queue latency, admission stalls by reason, outcome distribution, steps by kind, "
             "step sizes, host step time, CUDA-graph decode steps and refused compact steps.")

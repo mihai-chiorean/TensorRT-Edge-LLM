@@ -48,7 +48,6 @@ namespace trt_edgellm
 namespace rt
 {
 
-
 RuntimeCoordinator::RuntimeCoordinator(Config config)
     : mConfig(std::move(config))
     , mParallelConfig(mConfig.deployment.parallelConfig)
@@ -1008,7 +1007,7 @@ LLMGenerationRequest RuntimeCoordinator::prepareRequestState(LLMGenerationReques
     return preparedRequest;
 }
 
-std::vector<int32_t> RuntimeCoordinator::countPromptTokens(LLMGenerationRequest const& request) const
+std::vector<std::vector<int32_t>> RuntimeCoordinator::promptTokenIds(LLMGenerationRequest const& request) const
 {
     for (auto const& item : request.requests)
     {
@@ -1016,13 +1015,18 @@ std::vector<int32_t> RuntimeCoordinator::countPromptTokens(LLMGenerationRequest 
             "Prompt token counting is only available for text requests.");
     }
 
-    // Preserve countPromptTokens()'s read-only behavior even though the shared
-    // preparation path publishes formatted requests for inference callers.
+    // Preserve the read-only behavior even though the shared preparation path publishes formatted requests for
+    // inference callers.
     LLMGenerationRequest countRequest = request;
-    auto const preparedRequest = prepareRequestState(countRequest);
+    return prepareRequestState(countRequest).preTokenizedInputIds;
+}
+
+std::vector<int32_t> RuntimeCoordinator::countPromptTokens(LLMGenerationRequest const& request) const
+{
+    std::vector<std::vector<int32_t>> const prompts = promptTokenIds(request);
     std::vector<int32_t> counts;
-    counts.reserve(preparedRequest.preTokenizedInputIds.size());
-    for (auto const& tokenIds : preparedRequest.preTokenizedInputIds)
+    counts.reserve(prompts.size());
+    for (auto const& tokenIds : prompts)
     {
         ELLM_CHECK(tokenIds.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
             "Prompt token count exceeds the int32 range.");

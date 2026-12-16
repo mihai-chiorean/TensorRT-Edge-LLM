@@ -37,6 +37,8 @@ from ..media.video_sampling import VisualProfileCapacityError
 from ..parsing.tool_calling import ToolConfig, validate_tool_request
 from .engine import (LLM, TTS, AudioParams, CompletionOutput, SamplingParams,
                      StreamDelta, log_request_metrics)
+from .prefix_warmup import (PrefixTemplate, PrefixWarmup,
+                            deployment_fingerprint, prefix_template)
 
 logger = logging.getLogger("edgellm.server")
 
@@ -238,6 +240,23 @@ class _HandleLatch:
             self._cancelled = True
             if self._handle is not None:
                 self._handle.cancel()
+
+
+class _WarmupLease:
+    """A lease held by a warm-up request, so idle detection can ignore it."""
+
+    def __init__(self, lease: _AdmissionLease,
+                 on_release: Callable[[], None]) -> None:
+        self._lease = lease
+        self._on_release = on_release
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._on_release()
+        self._lease.release()
 
 
 @dataclass
@@ -476,6 +495,17 @@ class EngineClient:
         self._close_lock = asyncio.Lock()
         self._close_task = None
         self._closed = False
+        self._warmup = None
+        warmup_config = self._api_config.prefix_warmup
+        if warmup_config.enabled and self._capabilities.chat:
+            self._warmup = PrefixWarmup(warmup_config,
+                                        ids_for=self._warmup_prompt_ids,
+                                        run_chunk=self._run_warmup_request,
+                                        busy=self._has_client_requests,
+                                        deployment=deployment_fingerprint(
+                                            llm.model_dir))
+            self._warmup.load()
+        self._warmup_requests = 0
 
     @property
     def llm(self) -> Union[LLM, TTS]:
@@ -496,6 +526,108 @@ class EngineClient:
     @property
     def queued_requests(self) -> int:
         return self._admission.waiting
+
+    @property
+    def prefix_warmup(self) -> Optional[PrefixWarmup]:
+        return getattr(self, "_warmup", None)
+
+    def start(self) -> None:
+        """Start background work that needs the running event loop."""
+        if self.prefix_warmup is not None:
+            self.prefix_warmup.start()
+
+    def _has_client_requests(self) -> bool:
+        return (self._admission.active - self._warmup_requests > 0
+                or self._admission.waiting > 0)
+
+    async def _warmup_prompt_ids(self, template: PrefixTemplate,
+                                 probe: str) -> List[int]:
+        messages = list(template.messages) + [{
+            "role": "user",
+            "content": probe
+        }]
+        tool_config = validate_tool_request(messages, template.tools,
+                                            template.tool_choice,
+                                            template.parallel_tool_calls)
+        params = SamplingParams(max_tokens=1,
+                                enable_thinking=template.enable_thinking,
+                                reasoning_effort=template.reasoning_effort,
+                                lora_name=template.lora_name)
+        prepared = await self._prepare_warmup(
+            partial(self._llm._make_generation_request,
+                    messages,
+                    params,
+                    tools=tool_config.tools,
+                    tool_choice=tool_config.tool_choice,
+                    tool_config=tool_config))
+        try:
+            return await _run_sync(
+                partial(self._llm._prompt_token_ids, prepared.request))
+        finally:
+            prepared.release()
+
+    async def _run_warmup_request(self, token_ids: List[int], lora_name: str,
+                                  pin: bool) -> None:
+        params = SamplingParams(temperature=0.0,
+                                max_tokens=1,
+                                lora_name=lora_name,
+                                reuse_context=True,
+                                cache_generated_tokens=False)
+        prepared = await self._prepare_warmup(
+            partial(self._llm._make_completion_request, token_ids, params))
+        try:
+            prepared.request.context_cache_pin_prefix = pin
+            await _run_sync(partial(self._llm._complete_prepared_request,
+                                    prepared.request, params,
+                                    validate_tool_request([], None, None)),
+                            executor=self._executor)
+        finally:
+            prepared.release()
+
+    async def _prepare_warmup(self, operation) -> PreparedRequest:
+        self._warmup_requests += 1
+        try:
+            prepared = await self._prepare_native_request(operation)
+        except BaseException:
+            self._warmup_requests -= 1
+            raise
+        prepared.lease = _WarmupLease(prepared.lease, self._warmup_released)
+        return prepared
+
+    def _warmup_released(self) -> None:
+        self._warmup_requests -= 1
+
+    def _observe_prefix(self, messages, tool_config, sampling_params) -> None:
+        warmup = self.prefix_warmup
+        if warmup is None:
+            return
+        try:
+            warmup.observe(
+                prefix_template(messages, tool_config, sampling_params))
+        except Exception as exc:  # Learning never fails a client request.
+            logger.debug("Prefix warm-up observation skipped: %s", exc)
+
+    async def warm_prefix(self,
+                          messages: List[Dict[str, Any]],
+                          tool_config: ToolConfig,
+                          sampling_params: SamplingParams,
+                          wait: bool = False) -> Dict[str, Any]:
+        """Queue the shared prefix of a request for warm-up."""
+        warmup = self.prefix_warmup
+        if warmup is None:
+            raise UnsupportedFeatureError(
+                "prefix warm-up is disabled; launch with --prefix-warmup-dir "
+                "and --enable-context-reuse")
+        template = prefix_template(messages, tool_config, sampling_params)
+        if template is None:
+            raise InvalidRequestError(
+                "the request has no text system or developer message and no "
+                "tools to warm",
+                param="messages")
+        key = warmup.request(template)
+        if wait:
+            await warmup.wait_warmed(key)
+        return {"prefix": key[:12], **warmup.status()}
 
     def _engine_error(self, error: Exception) -> ServerError:
         """The HTTP error for a native failure: by its RequestFailureKind
@@ -531,6 +663,8 @@ class EngineClient:
             raise
 
     async def _close_runtime(self) -> None:
+        if self.prefix_warmup is not None:
+            await self.prefix_warmup.stop()
         await self._admission.close()
         try:
             await asyncio.to_thread(self._llm.close)
@@ -624,6 +758,14 @@ class EngineClient:
         apply_chat_template: bool = True,
         add_generation_prompt: bool = True,
     ) -> PreparedRequest:
+        if (apply_chat_template and add_generation_prompt
+                and sampling_params.reuse_context):
+            self._observe_prefix(
+                messages, tool_config
+                or validate_tool_request(messages, tools, tool_choice),
+                sampling_params)
+        elif self.prefix_warmup is not None:
+            self.prefix_warmup.note_activity()
         return await self._prepare_native_request(
             partial(
                 self._llm._make_generation_request,

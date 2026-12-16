@@ -97,6 +97,8 @@ public:
     //! Return the token count produced by the same preparation path used for inference.
     //! Only text requests are supported.
     std::vector<int32_t> countPromptTokens(LLMGenerationRequest const& request) const;
+    //! The prompt token ids countPromptTokens() counts.
+    std::vector<std::vector<int32_t>> promptTokenIds(LLMGenerationRequest const& request) const;
     void setVisualPrunerConfig(VisualPrunerConfig const& config);
 
     LLMGenerationResponse takeRankResponse(int32_t globalRank);

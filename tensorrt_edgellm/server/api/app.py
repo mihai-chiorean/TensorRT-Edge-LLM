@@ -56,6 +56,9 @@ def _lifespan(engine_client: EngineClient):
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         """Release native runtime resources after request processing stops."""
+        start = getattr(engine_client, "start", None)
+        if start is not None:
+            start()
         try:
             yield
         finally:

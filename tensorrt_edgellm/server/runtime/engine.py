@@ -2041,6 +2041,13 @@ class LLM:
         counts = counter.count_prompt_tokens(request)
         return counts[0] if counts else None
 
+    def _prompt_token_ids(self, request) -> List[int]:
+        """Prompt token ids of a prepared text request, as inference
+        tokenizes them."""
+        source = getattr(self, "_engine", None) or self._runtime
+        prompts = source.prompt_token_ids(request)
+        return list(prompts[0]) if prompts else []
+
     def _parse_generation_output(
         self,
         text: str,
