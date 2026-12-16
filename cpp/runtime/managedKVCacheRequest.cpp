@@ -396,14 +396,15 @@ ContextCacheRequest::AdmitSequenceStatus ManagedKVCacheRequest::admitSequence(st
     std::string const& loraCacheIdentity, DecodingKvHeadroom const& headroom, int32_t& prefillStart,
     ResidentRef resident, cudaStream_t stream, ContextCacheLookupPolicy lookupPolicy,
     ContextCacheCommitPolicy commitPolicy, std::vector<int32_t> const& mediaTokenIds,
-    std::vector<Hash128> const& imageContentDigests, std::vector<audioUtils::AudioData> const& audioBuffers)
+    std::vector<Hash128> const& imageContentDigests, std::vector<audioUtils::AudioData> const& audioBuffers,
+    bool pinPublishedPrefix)
 {
     if (!hasContextReuse())
     {
         return ContextCacheRequest::AdmitSequenceStatus::kFailed;
     }
     return contextRequest().admitSequence(tokenIds, loraCacheIdentity, headroom, prefillStart, resident, stream,
-        lookupPolicy, commitPolicy, mediaTokenIds, imageContentDigests, audioBuffers);
+        lookupPolicy, commitPolicy, mediaTokenIds, imageContentDigests, audioBuffers, pinPublishedPrefix);
 }
 
 bool ManagedKVCacheRequest::prepareSequenceAdmission(int32_t sequenceIndex)

@@ -1988,3 +1988,175 @@ TEST(ContextCacheManagerTests, SpecEvictionRemovesBothIndices)
     expectPoolState(manager, ResourceType::kBaseKvPage, {0, 0, 0}, {0, 0, 1}, 2);
     expectPoolState(manager, ResourceType::kDraftKvPage, {0, 0, 0}, {0, 0, 1}, 2);
 }
+
+TEST(ContextCacheManagerTests, PressureEvictionTakesUnpinnedRecordsBeforeAnOlderPinnedRecord)
+{
+    // Given a pinned record that is the least recently used and a newer unpinned record filling the pool
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{6, 0, 0, 0}, 8);
+    manager.setPinnedBasePageLimit(2);
+    PublishedRecord const pinned = publishPrivateRecord(manager, {kHASH_A, kHASH_B});
+    ASSERT_TRUE(manager.pinRecord(pinned.id));
+    PublishedRecord const unpinned = publishPrivateRecord(manager, {kHASH_C, kHASH_D});
+    ASSERT_EQ(manager.records().lruToMru(), std::vector<RecordId>({pinned.id, unpinned.id}));
+
+    // When a request needs more pages than are free
+    AcquireResult result = manager.acquireVanilla({}, 4 * kPAGE_SIZE);
+
+    // Then the unpinned record is evicted and the pinned prefix stays cached
+    ASSERT_EQ(result.status, AcquireStatus::kAcquired);
+    EXPECT_EQ(manager.records().lruToMru(), std::vector<RecordId>{pinned.id});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_A), std::optional<PageId>{pinned.producerPages[0]});
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_B), std::optional<PageId>{pinned.producerPages[1]});
+    EXPECT_FALSE(manager.baseIndex().lookup(kHASH_C).has_value());
+    EXPECT_EQ(manager.pinnedRecordCount(), 1);
+    EXPECT_EQ(manager.pinnedBasePageCount(), 2);
+    EXPECT_EQ(manager.metrics().pinnedRecordEvictions, 0U);
+}
+
+TEST(ContextCacheManagerTests, PinnedRecordYieldsWhenUnpinnedRecordsCannotMeetTheDemand)
+{
+    // Given a pinned record and an unpinned record that together hold the whole pool
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{4, 0, 0, 0}, 8);
+    manager.setPinnedBasePageLimit(4);
+    PublishedRecord const pinned = publishPrivateRecord(manager, {kHASH_A, kHASH_B});
+    ASSERT_TRUE(manager.pinRecord(pinned.id));
+    PublishedRecord const unpinned = publishPrivateRecord(manager, {kHASH_C, kHASH_D});
+    ASSERT_EQ(manager.pools().freeCount(ResourceType::kBaseKvPage), 0);
+
+    // When a request needs every page of the pool
+    AcquireResult result = manager.acquireVanilla({}, 4 * kPAGE_SIZE);
+
+    // Then the request still gets its pages: the pin yields after the unpinned record
+    ASSERT_EQ(result.status, AcquireStatus::kAcquired);
+    EXPECT_EQ(takeLease(result).basePages().size(), 4U);
+    EXPECT_EQ(manager.records().size(), 0U);
+    EXPECT_EQ(manager.pinnedRecordCount(), 0);
+    EXPECT_EQ(manager.pinnedBasePageCount(), 0);
+    EXPECT_EQ(manager.metrics().pinnedRecordEvictions, 1U);
+}
+
+TEST(ContextCacheManagerTests, PinLimitReleasesTheLeastRecentlyUsedPin)
+{
+    // Given a three-page pin limit and a pinned two-page record
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{8, 0, 0, 0}, 8);
+    manager.setPinnedBasePageLimit(3);
+    PublishedRecord const first = publishPrivateRecord(manager, {kHASH_A, kHASH_B});
+    ASSERT_TRUE(manager.pinRecord(first.id));
+
+    // When a second two-page record is pinned
+    PublishedRecord const second = publishPrivateRecord(manager, {kHASH_C, kHASH_D});
+    bool const secondPinned = manager.pinRecord(second.id);
+
+    // Then the older pin is released, its record stays cached, and the newer pin holds
+    EXPECT_TRUE(secondPinned);
+    EXPECT_FALSE(manager.records().isPinned(first.id));
+    EXPECT_TRUE(manager.records().isPinned(second.id));
+    EXPECT_TRUE(manager.records().contains(first.id));
+    EXPECT_EQ(manager.pinnedBasePageCount(), 2);
+    EXPECT_EQ(manager.metrics().pinReleases, 1U);
+
+    // And a record larger than the limit on its own is not kept pinned
+    constexpr BlockHash kHASH_F{0x6666666666666666ULL, 0xFFFFFFFFFFFFFFFFULL};
+    constexpr BlockHash kHASH_G{0x7777777777777777ULL, 0x1212121212121212ULL};
+    constexpr BlockHash kHASH_H{0x8888888888888888ULL, 0x3434343434343434ULL};
+    PublishedRecord const large = publishPrivateRecord(manager, {kHASH_E, kHASH_F, kHASH_G, kHASH_H});
+    EXPECT_FALSE(manager.pinRecord(large.id));
+    EXPECT_TRUE(manager.records().isPinned(second.id));
+}
+
+TEST(ContextCacheManagerTests, PinsShareTheirCommonPrefixPagesAgainstTheLimit)
+{
+    // Given a two-page limit and a pinned one-page prefix
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{4, 0, 0, 0}, 8);
+    manager.setPinnedBasePageLimit(2);
+    PublishedRecord const prefix = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_TRUE(manager.pinRecord(prefix.id));
+
+    // When its two-page extension is pinned too
+    AcquireResult extensionResult = manager.acquireVanilla({kHASH_A}, 2 * kPAGE_SIZE);
+    CacheRequestLease extensionLease = takeLease(extensionResult);
+    PublishResult const published = manager.publish(extensionLease, PublishRequest{{kHASH_A, kHASH_B}, 2 * kPAGE_SIZE});
+    extensionLease.release();
+    ASSERT_TRUE(published.record.has_value());
+
+    // Then both stay pinned: they hold two distinct pages
+    EXPECT_TRUE(manager.pinRecord(*published.record));
+    EXPECT_TRUE(manager.records().isPinned(prefix.id));
+    EXPECT_EQ(manager.pinnedRecordCount(), 2);
+    EXPECT_EQ(manager.pinnedBasePageCount(), 2);
+}
+
+TEST(ContextCacheManagerTests, ZeroPinLimitDisablesPinning)
+{
+    // Given the default limit of zero
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{2, 0, 0, 0}, 4);
+    PublishedRecord const record = publishPrivateRecord(manager, {kHASH_A});
+
+    // When a record is pinned
+    bool const pinned = manager.pinRecord(record.id);
+
+    // Then nothing is pinned
+    EXPECT_FALSE(pinned);
+    EXPECT_FALSE(manager.records().isPinned(record.id));
+    EXPECT_EQ(manager.pinnedRecordCount(), 0);
+}
+
+TEST(ContextCacheManagerTests, RecordLimitEvictsTheLruUnpinnedRecord)
+{
+    // Given a two-record limit with the older record pinned
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 2);
+    manager.setPinnedBasePageLimit(1);
+    PublishedRecord const pinned = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_TRUE(manager.pinRecord(pinned.id));
+    PublishedRecord const unpinned = publishPrivateRecord(manager, {kHASH_B});
+
+    // When a third record is published
+    PublishedRecord const third = publishPrivateRecord(manager, {kHASH_C});
+
+    // Then the unpinned record makes room, not the older pinned one
+    EXPECT_EQ(third.status, PublishStatus::kPublished);
+    EXPECT_TRUE(manager.records().contains(pinned.id));
+    EXPECT_FALSE(manager.records().contains(unpinned.id));
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_A), std::optional<PageId>{pinned.producerPages[0]});
+}
+
+TEST(ContextCacheManagerTests, RecordLimitDropsTheNewRecordWhenEveryRetainedRecordIsPinned)
+{
+    // Given a one-record limit held by a pinned record and free pages
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 1);
+    manager.setPinnedBasePageLimit(1);
+    PublishedRecord const pinned = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_TRUE(manager.pinRecord(pinned.id));
+
+    // When an unrelated record is published
+    CacheRequestLease lease = acquirePrivatePages(manager, 1);
+    PublishResult const result = manager.publish(lease, PublishRequest{{kHASH_B}, kPAGE_SIZE});
+    lease.release();
+
+    // Then the pinned record stays and the new one is not retained
+    EXPECT_EQ(result.status, PublishStatus::kPublished);
+    EXPECT_FALSE(result.record.has_value());
+    EXPECT_TRUE(manager.records().contains(pinned.id));
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_A), std::optional<PageId>{pinned.producerPages[0]});
+    EXPECT_EQ(manager.pinnedRecordCount(), 1);
+}
+
+TEST(ContextCacheManagerTests, RecordLimitLetsARequestedPinReplaceAnOlderPin)
+{
+    // Given a one-record limit held by a pinned record
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{3, 0, 0, 0}, 1);
+    manager.setPinnedBasePageLimit(1);
+    PublishedRecord const older = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_TRUE(manager.pinRecord(older.id));
+
+    // When a publication that asks for a pin arrives
+    CacheRequestLease lease = acquirePrivatePages(manager, 1);
+    PublishResult const result
+        = manager.publish(lease, PublishRequest{{kHASH_B}, kPAGE_SIZE, std::nullopt, /*pinRequested=*/true});
+    lease.release();
+
+    // Then it replaces the older pinned record and can be pinned
+    ASSERT_TRUE(result.record.has_value());
+    EXPECT_FALSE(manager.records().contains(older.id));
+    EXPECT_TRUE(manager.pinRecord(*result.record));
+}

@@ -165,6 +165,31 @@ def test_context_cache_config_rejects_ignored_or_invalid_options():
         ContextCacheConfig(enabled=True, max_snapshots=2**31)
 
 
+def test_pinned_page_limit_defaults_to_auto_and_parses_from_the_cli():
+    # Given the default configuration and one that sets the pinned page limit
+    default = parse_server_config(["Qwen/Qwen3.5-0.8B"])
+    tuned = parse_server_config([
+        "Qwen/Qwen3.5-0.8B", "--enable-context-reuse",
+        "--context-cache-max-pinned-pages", "0"
+    ])
+    # Then the default is auto (-1) and the flag reaches the cache config
+    assert default.model.context_cache_config.max_pinned_pages == -1
+    assert tuned.model.context_cache_config.max_pinned_pages == 0
+    assert ContextCacheConfig.parse({
+        "enabled": True,
+        "max_pinned_pages": 64
+    }).max_pinned_pages == 64
+
+
+def test_pinned_page_limit_rejects_invalid_values():
+    with pytest.raises(ServerConfigError, match="max_pinned_pages"):
+        ContextCacheConfig(enabled=True, max_pinned_pages=-2)
+    with pytest.raises(ServerConfigError, match="max_pinned_pages"):
+        ContextCacheConfig(enabled=True, max_pinned_pages=True)
+    with pytest.raises(ServerConfigError, match="tuning requires"):
+        ContextCacheConfig(max_pinned_pages=8)
+
+
 @pytest.mark.parametrize("kwargs,match", [
     ({
         "max_queued_requests": -1

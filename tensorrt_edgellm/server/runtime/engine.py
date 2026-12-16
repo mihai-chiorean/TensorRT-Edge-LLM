@@ -78,14 +78,13 @@ _DEFAULT_DRAFT_TOP_K = 10
 _DEFAULT_DRAFT_STEP = 6
 # Linear depth 4 was the fastest Gemma 4 E4B MTP shape on Orin (AGX, 2026-10).
 _DEFAULT_GEMMA4_MTP_DRAFT_STEP = 4
-_CONTEXT_CACHE_COUNTER_FIELDS = ("admitted_sequences", "hit_sequences",
-                                 "media_aware_sequences",
-                                 "lookup_bypass_sequences",
-                                 "forced_cold_sequences", "matched_tokens",
-                                 "reused_tokens", "committed_publications",
-                                 "existing_publications", "hybrid_restores",
-                                 "hybrid_snapshot_pressure_skips",
-                                 "current_records", "evicted_records")
+_CONTEXT_CACHE_COUNTER_FIELDS = (
+    "admitted_sequences", "hit_sequences", "media_aware_sequences",
+    "lookup_bypass_sequences", "forced_cold_sequences", "matched_tokens",
+    "reused_tokens", "committed_publications", "existing_publications",
+    "hybrid_restores", "hybrid_snapshot_pressure_skips", "current_records",
+    "evicted_records", "pinned_records", "pinned_base_pages",
+    "pinned_base_page_limit", "pin_releases", "pinned_record_evictions")
 _CONTEXT_CACHE_POOL_FIELDS = ("base_kv_pages", "recurrent_snapshots",
                               "partial_kv_snapshots", "swa_kv_pages")
 _QWEN_VISUAL_MODEL_TYPES = ("qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5",
@@ -1015,6 +1014,7 @@ def _native_context_cache_config(rt, config: ContextCacheConfig):
     native.enabled = config.enabled
     native.max_records = config.max_records
     native.max_snapshots = config.max_snapshots
+    native.max_pinned_base_pages = config.max_pinned_pages
     native.encoder_embedding_cache_budget_bytes = (
         config.encoder_embedding_cache_budget_bytes)
     return native

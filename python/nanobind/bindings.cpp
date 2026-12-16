@@ -1131,7 +1131,12 @@ NB_MODULE(_edgellm_runtime, m)
         .def_ro("reclaimed_draft_kv_pages", &ContextCacheMetrics::reclaimedDraftKvPages)
         .def_ro("reclaimed_recurrent_snapshots", &ContextCacheMetrics::reclaimedRecurrentSnapshots)
         .def_ro("reclaimed_partial_kv_snapshots", &ContextCacheMetrics::reclaimedPartialKvSnapshots)
-        .def_ro("reclaimed_swa_kv_pages", &ContextCacheMetrics::reclaimedSwaKvPages);
+        .def_ro("reclaimed_swa_kv_pages", &ContextCacheMetrics::reclaimedSwaKvPages)
+        .def_ro("pinned_records", &ContextCacheMetrics::pinnedRecords)
+        .def_ro("pinned_base_pages", &ContextCacheMetrics::pinnedBasePages)
+        .def_ro("pinned_base_page_limit", &ContextCacheMetrics::pinnedBasePageLimit)
+        .def_ro("pin_releases", &ContextCacheMetrics::pinReleases)
+        .def_ro("pinned_record_evictions", &ContextCacheMetrics::pinnedRecordEvictions);
 
     py::enum_<PleResidency>(m, "PleResidency")
         .value("RESIDENT", PleResidency::kRESIDENT)
@@ -1147,6 +1152,7 @@ NB_MODULE(_edgellm_runtime, m)
         .def_rw("enabled", &ContextCacheConfig::enabled)
         .def_rw("max_records", &ContextCacheConfig::maxRecords)
         .def_rw("max_snapshots", &ContextCacheConfig::maxSnapshots)
+        .def_rw("max_pinned_base_pages", &ContextCacheConfig::maxPinnedBasePages)
         .def_rw("encoder_embedding_cache_budget_bytes", &ContextCacheConfig::encoderEmbeddingCacheBudgetBytes);
 
     // ========================================================================
@@ -1492,6 +1498,7 @@ NB_MODULE(_edgellm_runtime, m)
         .def_rw("num_logprobs", &LLMGenerationRequest::numLogprobs)
         .def_rw("context_cache_lookup_policy", &LLMGenerationRequest::contextCacheLookupPolicy)
         .def_rw("context_cache_commit_policy", &LLMGenerationRequest::contextCacheCommitPolicy)
+        .def_rw("context_cache_pin_prefix", &LLMGenerationRequest::contextCachePinPrefix)
         .def_rw("context_cache_replay_tail_length", &LLMGenerationRequest::contextCacheReplayTailLength)
         .def_rw("priority", &LLMGenerationRequest::priority,
             "Scheduling priority; lower is served first. Honoured by a RequestEngine with "

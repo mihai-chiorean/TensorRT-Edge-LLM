@@ -179,6 +179,14 @@ public:
     //! each record's effective recency is the larger of its own stamp and the live access recency of its terminal
     //! base page, so a base-page hit alone moves the owning record toward MRU.
     std::vector<RecordId> lruToMru() const;
+    //! Mark or unmark a record as pinned. Erasing a record drops its pin.
+    void setPinned(RecordId id, bool pinned);
+    bool isPinned(RecordId id) const;
+    //! Pinned record IDs, least-recently-used first.
+    std::vector<RecordId> pinnedLruToMru() const;
+    //! Victim order for eviction: unpinned records least-recently-used first, then pinned records in the same
+    //! order, so a pin only defers eviction and never makes a demand infeasible.
+    std::vector<RecordId> evictionOrder() const;
     size_t size() const noexcept;
     int32_t maxRecords() const noexcept;
 
@@ -192,6 +200,7 @@ private:
     {
         CacheRecord record;
         uint64_t recencySeq{};
+        bool pinned{false};
     };
 
     RecordId mNextId{1};

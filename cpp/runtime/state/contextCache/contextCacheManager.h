@@ -114,10 +114,11 @@ enum class PublishStatus : uint8_t
 struct PublishRequest
 {
     PublishRequest(std::vector<BlockHash> hashes, int32_t stateLength,
-        std::optional<SwaWindowState> settledSwaState = std::nullopt)
+        std::optional<SwaWindowState> settledSwaState = std::nullopt, bool pinRequested = false)
         : fullBlockHashes(std::move(hashes))
         , residentStateLength(stateLength)
         , swaWindowState(std::move(settledSwaState))
+        , pinRequested(pinRequested)
     {
     }
 
@@ -127,6 +128,8 @@ struct PublishRequest
     int32_t residentStateLength{};
     //! Settled state supplied by BoundedSwaKVPageManager after the execution completion point.
     std::optional<SwaWindowState> swaWindowState;
+    //! The caller pins the record after publication; at the record limit it may then replace a pinned record.
+    bool pinRequested{false};
 };
 
 //! Detailed publication outcome describing the record path selected at commit time.
@@ -152,6 +155,8 @@ struct HybridPublishRequest
     std::vector<BlockHash> fullBlockHashes;
     HybridCheckpointKey checkpoint;
     HybridSnapshotReservation snapshots;
+    //! See PublishRequest::pinRequested.
+    bool pinRequested{false};
 };
 
 //! Cumulative outcomes of record eviction. Reclaimed counts include only resources returned to a free list at the
@@ -164,6 +169,10 @@ struct ContextCacheManagerMetrics
     uint64_t reclaimedRecurrentSnapshots{};
     uint64_t reclaimedPartialKvSnapshots{};
     uint64_t reclaimedSwaKvPages{};
+    //! Pins dropped because the pinned base pages exceeded the limit (the record stays cached, unpinned).
+    uint64_t pinReleases{};
+    //! Pinned records evicted because a demand could not be met from unpinned records alone.
+    uint64_t pinnedRecordEvictions{};
 };
 
 //! Host orchestrator for the complete context-cache lifecycle under an externally serialized single-writer contract.
@@ -237,6 +246,16 @@ public:
     //! coherent draft path through the (exactLength - 1) boundary. The caller must make snapshot writes terminal first.
     PublishResult publishHybridMtp(CacheRequestLease& lease, HybridPublishRequest const& request);
 
+    //! Most distinct base pages pinned records may hold; 0 (the default) disables pinning.
+    void setPinnedBasePageLimit(int32_t pages);
+    int32_t pinnedBasePageLimit() const noexcept;
+    //! Pin a published record so eviction takes it only after every unpinned record. A record with more base pages
+    //! than the limit is not pinned. When the pinned records then hold more distinct base pages than the limit, the
+    //! least recently used pins are released. Returns whether the record is pinned.
+    bool pinRecord(RecordId id);
+    int32_t pinnedRecordCount() const noexcept;
+    int32_t pinnedBasePageCount() const noexcept;
+
     //! Acquire resources for an externally-constructed reuse plan. The caller may trim or adjust the plan (e.g. media
     //! boundary trimming) before committing it to lease allocation.
     AcquireResult acquire(ReusePlan plan);
@@ -258,6 +277,7 @@ private:
     void evictRecord(RecordId id);
     void applyTreeEviction(TreeEvictionPlan const& plan, std::optional<RecordId> protectedRecord = std::nullopt);
     void releaseLeaseResource(CacheRequestLease& lease, ResourceId resource);
+    void refreshPinnedCounts();
 
     int32_t mPageSize{};
     std::optional<SwaCacheConfig> mSwaConfig;
@@ -268,6 +288,9 @@ private:
     std::optional<SpecReuseContract> mSpecReuseContract;
     CacheRecordStore mRecords;
     ContextCacheManagerMetrics mMetrics;
+    int32_t mPinnedBasePageLimit{};
+    int32_t mPinnedRecords{};
+    int32_t mPinnedBasePages{};
 };
 
 } // namespace rt

@@ -250,6 +250,9 @@ class ContextCacheConfig:
     max_records: int = 1024
     # Total snapshots on a model with recurrent layers; 0 keeps 4 x max batch size.
     max_snapshots: int = 0
+    # Base KV pages that pinned prefixes may hold; -1 is a quarter of the
+    # pool, 0 disables pinning.
+    max_pinned_pages: int = -1
     # Device budget for the content-addressed ViT/audio encoder output cache.
     # Independent of `enabled` (the runtime keys it only on media engines);
     # zero disables the cache.
@@ -273,8 +276,14 @@ class ContextCacheConfig:
                 raise ServerConfigError(
                     f"context_cache.{name} must fit a signed {width}-bit integer"
                 )
-        if not self.enabled and (self.max_records != 1024
-                                 or self.max_snapshots):
+        if (isinstance(self.max_pinned_pages, bool)
+                or not isinstance(self.max_pinned_pages, int)
+                or not -1 <= self.max_pinned_pages <= _INT32_MAX):
+            raise ServerConfigError(
+                "context_cache.max_pinned_pages must be -1 or a non-negative "
+                "32-bit integer")
+        if not self.enabled and (self.max_records != 1024 or self.max_snapshots
+                                 or self.max_pinned_pages != -1):
             raise ServerConfigError(
                 "context-cache tuning requires context reuse to be enabled")
 
@@ -296,6 +305,7 @@ class ContextCacheConfig:
             "enabled",
             "max_records",
             "max_snapshots",
+            "max_pinned_pages",
             "encoder_embedding_cache_budget_bytes",
         }
         unsupported = sorted(set(raw) - supported)
@@ -867,6 +877,13 @@ def create_argument_parser(
         help=("Total snapshots kept for context reuse on a model with "
               "recurrent layers (default: 4 x max batch size)"))
     model.add_argument(
+        "--context-cache-max-pinned-pages",
+        type=int,
+        default=-1,
+        help=("Base KV pages that pinned (warmed) prefixes may hold; pinned "
+              "prefixes are evicted only after every unpinned one. -1 "
+              "(default) is a quarter of the page pool, 0 disables pinning"))
+    model.add_argument(
         "--context-cache-encoder-embedding-budget-bytes",
         type=_non_negative_int,
         default=_DEFAULT_ENCODER_EMBEDDING_CACHE_BUDGET_BYTES,
@@ -918,6 +935,7 @@ def parse_server_config(argv: Optional[Sequence[str]] = None,
         enabled=args.enable_context_reuse,
         max_records=args.context_cache_max_records,
         max_snapshots=args.context_cache_max_snapshots,
+        max_pinned_pages=args.context_cache_max_pinned_pages,
         encoder_embedding_cache_budget_bytes=(
             args.context_cache_encoder_embedding_budget_bytes),
     )

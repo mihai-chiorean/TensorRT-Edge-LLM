@@ -999,6 +999,22 @@ def test_blocking_context_cache_counters_do_not_wait_for_a_running_request():
     assert counters["base_kv_pages"] == {"free": 40, "capacity": 96}
 
 
+def test_context_cache_counters_report_pins():
+    """Given native metrics with pinned prefixes, when /health reads the
+    counters, then the pin occupancy, limit and pressure counts are reported."""
+    native = _NativeCacheMetrics(pinned_records=2,
+                                 pinned_base_pages=37,
+                                 pinned_base_page_limit=96,
+                                 pin_releases=1,
+                                 pinned_record_evictions=0)
+    counters = _blocking_metrics_llm(native).get_context_cache_counters()
+    assert counters["pinned_records"] == 2
+    assert counters["pinned_base_pages"] == 37
+    assert counters["pinned_base_page_limit"] == 96
+    assert counters["pin_releases"] == 1
+    assert counters["pinned_record_evictions"] == 0
+
+
 def test_blocking_context_cache_counters_are_none_when_closed_or_disabled():
     llm = _blocking_metrics_llm(_NativeCacheMetrics(hit_sequences=1))
     assert llm.get_context_cache_counters()["hit_sequences"] == 1
@@ -1099,6 +1115,7 @@ def test_context_cache_config_maps_to_native_runtime_value():
             self.enabled = False
             self.max_records = 0
             self.max_snapshots = 0
+            self.max_pinned_base_pages = 0
             self.encoder_embedding_cache_budget_bytes = -1
 
     native = _native_context_cache_config(
@@ -1106,12 +1123,14 @@ def test_context_cache_config_maps_to_native_runtime_value():
         ContextCacheConfig(enabled=True,
                            max_records=17,
                            max_snapshots=6,
+                           max_pinned_pages=48,
                            encoder_embedding_cache_budget_bytes=4096),
     )
 
     assert native.enabled
     assert native.max_records == 17
     assert native.max_snapshots == 6
+    assert native.max_pinned_base_pages == 48
     assert native.encoder_embedding_cache_budget_bytes == 4096
 
     disabled = _native_context_cache_config(
@@ -1120,6 +1139,7 @@ def test_context_cache_config_maps_to_native_runtime_value():
     )
     assert not disabled.enabled
     assert disabled.encoder_embedding_cache_budget_bytes == 0
+    assert disabled.max_pinned_base_pages == -1
 
 
 @pytest.mark.parametrize(

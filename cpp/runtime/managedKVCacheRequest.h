@@ -94,7 +94,7 @@ public:
         ResidentRef resident, cudaStream_t stream, ContextCacheLookupPolicy lookupPolicy,
         ContextCacheCommitPolicy commitPolicy, std::vector<int32_t> const& mediaTokenIds = {},
         std::vector<Hash128> const& imageContentDigests = {},
-        std::vector<audioUtils::AudioData> const& audioBuffers = {});
+        std::vector<audioUtils::AudioData> const& audioBuffers = {}, bool pinPublishedPrefix = false);
     bool prepareSequenceAdmission(int32_t sequenceIndex);
     bool enqueueSequenceAdmissionCapture(int32_t sequenceIndex);
     bool completeSequenceAdmissionDeviceWork(int32_t sequenceIndex);

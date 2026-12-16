@@ -98,7 +98,7 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
         }
     };
 
-    std::vector<RecordId> evictionOrder = records.lruToMru();
+    std::vector<RecordId> evictionOrder = records.evictionOrder();
     if (mruRecord.has_value())
     {
         auto const hit = std::find(evictionOrder.begin(), evictionOrder.end(), *mruRecord);

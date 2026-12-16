@@ -362,6 +362,7 @@ struct ContextCacheCoordinator::RequestHandle::Impl
         int32_t reuseTokenLength{};
         ContextCacheLookupPolicy lookupPolicy{ContextCacheLookupPolicy::kUseCache};
         ContextCacheCommitPolicy commitPolicy{ContextCacheCommitPolicy::kIncludingGeneratedTokens};
+        bool pinPublishedPrefix{};
         int32_t replayTailLength{};
         int32_t committedStateLength{};
         int32_t publishedFullBlockCount{};
@@ -887,9 +888,9 @@ public:
             return syncStatus;
         }
 
-        PublishResult const result = mCoordinator.mManager.publishHybridMtp(
-            sequence.lease, HybridPublishRequest{std::move(hashes), checkpoint, *reservation});
-        mCoordinator.recordPublication(result.status);
+        PublishResult const result = mCoordinator.mManager.publishHybridMtp(sequence.lease,
+            HybridPublishRequest{std::move(hashes), checkpoint, *reservation, sequence.pinPublishedPrefix});
+        mCoordinator.recordPublication(result, sequence.pinPublishedPrefix);
         mCoordinator.mManager.retireHybridSnapshotReservation(sequence.lease, *reservation);
         sequence.publishedExactLength = residentStateLength;
         sequence.publishedFullBlockCount = result.publishedBaseFullBlockCount;
@@ -1157,6 +1158,9 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
     , mMaxPrefillLength(deployment.base.maxSupportedInputLength)
 {
     ELLM_CHECK(config.enabled, "ContextCacheCoordinator requires an enabled ContextCacheConfig");
+    int32_t const basePagePool = mManager.pools().capacity(ResourceType::kBaseKvPage);
+    mManager.setPinnedBasePageLimit(
+        config.maxPinnedBasePages < 0 ? basePagePool / 4 : std::min(config.maxPinnedBasePages, basePagePool));
     if (isSpecDeployment())
     {
         bool const pagedSpecState = ownsPagedSpecState();
@@ -1382,6 +1386,7 @@ bool ContextCacheCoordinator::acquireIntoRequest(RequestHandle::Impl& request,
     sequence.reuseTokenLength = acquired.plan.reuseTokenLength;
     sequence.lookupPolicy = admission.lookupPolicy;
     sequence.commitPolicy = admission.commitPolicy;
+    sequence.pinPublishedPrefix = admission.pinPublishedPrefix;
     sequence.replayTailLength = admission.replayTailLength;
     sequence.resident = admission.resident;
     sequence.committedStateLength = acquired.plan.reuseTokenLength;
@@ -1485,6 +1490,7 @@ ContextCacheCoordinator::BeginRequestResult ContextCacheCoordinator::beginReques
         sequence.reuseTokenLength = acquired.plan.reuseTokenLength;
         sequence.lookupPolicy = sequenceAdmission.lookupPolicy;
         sequence.commitPolicy = sequenceAdmission.commitPolicy;
+        sequence.pinPublishedPrefix = sequenceAdmission.pinPublishedPrefix;
         sequence.replayTailLength = sequenceAdmission.replayTailLength;
         sequence.committedStateLength = acquired.plan.reuseTokenLength;
         sequence.commonStateLength = acquired.plan.reuseTokenLength;
@@ -2115,9 +2121,9 @@ void ContextCacheCoordinator::publishReadyHybridEndpoint(RequestHandle::Impl& re
     Hash128 const* seqMediaPtr = sequence.perPositionMediaHash.empty() ? nullptr : sequence.perPositionMediaHash.data();
     std::vector<BlockHash> hashes
         = hashRequestFullBlocks(sequence.tokenIds.data(), fullTokenCount, sequence.keyExtras, seqMediaPtr);
-    PublishResult const result = mManager.publishHybrid(
-        sequence.lease, HybridPublishRequest{std::move(hashes), staged.checkpoint, staged.snapshots});
-    recordPublication(result.status);
+    PublishResult const result = mManager.publishHybrid(sequence.lease,
+        HybridPublishRequest{std::move(hashes), staged.checkpoint, staged.snapshots, sequence.pinPublishedPrefix});
+    recordPublication(result, sequence.pinPublishedPrefix);
     mManager.retireHybridSnapshotReservation(sequence.lease, staged.snapshots);
     sequence.stagedHybridPublication.reset();
     sequence.publishedExactLength = staged.checkpoint.exactLength;
@@ -2153,9 +2159,10 @@ void ContextCacheCoordinator::publishReadyEndpoint(
     {
         settledSwaState = swaWindowState->get();
     }
-    PublishResult const result = mManager.publish(
-        sequence.lease, PublishRequest{std::move(hashes), sequence.committedStateLength, std::move(settledSwaState)});
-    recordPublication(result.status);
+    PublishResult const result = mManager.publish(sequence.lease,
+        PublishRequest{
+            std::move(hashes), sequence.committedStateLength, std::move(settledSwaState), sequence.pinPublishedPrefix});
+    recordPublication(result, sequence.pinPublishedPrefix);
     sequence.publishedFullBlockCount = result.publishedBaseFullBlockCount;
 }
 
@@ -2199,16 +2206,21 @@ void ContextCacheCoordinator::publishSpecEndpoint(RequestHandle::Impl& request, 
     }
     PublishResult const result = mManager.publish(sequence.lease,
         PublishRequest{std::move(hashes),
-            swaWindowState.has_value() ? static_cast<int32_t>(tokenCount) : commonStateLength, std::move(window)});
-    recordPublication(result.status);
+            swaWindowState.has_value() ? static_cast<int32_t>(tokenCount) : commonStateLength, std::move(window),
+            sequence.pinPublishedPrefix});
+    recordPublication(result, sequence.pinPublishedPrefix);
     sequence.publishedFullBlockCount = result.publishedBaseFullBlockCount;
     ++mMetrics.specPairPublications;
 }
 
-void ContextCacheCoordinator::recordPublication(PublishStatus status) noexcept
+void ContextCacheCoordinator::recordPublication(PublishResult const& result, bool pin)
 {
+    if (pin && result.record.has_value())
+    {
+        mManager.pinRecord(*result.record);
+    }
     ++mMetrics.publicationAttempts;
-    switch (status)
+    switch (result.status)
     {
     case PublishStatus::kPublished:
         ++mMetrics.committedPublications;
@@ -2930,6 +2942,11 @@ ContextCacheMetrics ContextCacheCoordinator::metrics() const noexcept
     result.reclaimedRecurrentSnapshots = managerMetrics.reclaimedRecurrentSnapshots;
     result.reclaimedPartialKvSnapshots = managerMetrics.reclaimedPartialKvSnapshots;
     result.reclaimedSwaKvPages = managerMetrics.reclaimedSwaKvPages;
+    result.pinnedRecords = static_cast<uint64_t>(mManager.pinnedRecordCount());
+    result.pinnedBasePages = static_cast<uint64_t>(mManager.pinnedBasePageCount());
+    result.pinnedBasePageLimit = static_cast<uint64_t>(mManager.pinnedBasePageLimit());
+    result.pinReleases = managerMetrics.pinReleases;
+    result.pinnedRecordEvictions = managerMetrics.pinnedRecordEvictions;
     return result;
 }
 

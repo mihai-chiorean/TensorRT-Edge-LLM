@@ -153,7 +153,7 @@ public:
         DecodingKvHeadroom const& headroom, int32_t& prefillStart, ResidentRef resident, cudaStream_t stream,
         ContextCacheLookupPolicy lookupPolicy, ContextCacheCommitPolicy commitPolicy,
         std::vector<int32_t> const& mediaTokenIds = {}, std::vector<Hash128> const& imageContentDigests = {},
-        std::vector<audioUtils::AudioData> const& audioBuffers = {});
+        std::vector<audioUtils::AudioData> const& audioBuffers = {}, bool pinPublishedPrefix = false);
 
     //! @name Sequence-admission transaction (see ContextCacheCoordinator). Several sequences may be in
     //! admission at once; each prefill chunk runs prepare -> (final chunk: capture) -> stream sync ->
