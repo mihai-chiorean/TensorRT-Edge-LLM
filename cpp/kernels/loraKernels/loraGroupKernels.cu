@@ -798,10 +798,10 @@ LoraGroupPlan planLoraGroup(
     int64_t M, int32_t K, LoraTarget const* targets, int32_t nbTargets, int32_t grid, size_t smemLimit) noexcept
 {
     LoraGroupPlan plan{};
-    // One launch for short prefills up to kLoraGroupMidMaxM rows on 16+ SMs, up to 32 rows on smaller
-    // grids: with half the CTAs each one streams twice the base rows, and above 32 rows the
-    // shrink + expand path measured faster for gate/up, down and o (8-CTA grid emulated on AGX Orin).
-    int32_t const maxM = grid >= 16 ? kLoraGroupMidMaxM : 32;
+    // One launch for short prefills up to kLoraGroupMidMaxM rows on 8+ SMs, up to 32 rows on smaller
+    // grids. On the Orin NX 16 GB (8 SMs) the single launch is about 3 ms faster per 33-64-row prefill
+    // of Gemma 4 E4B with a rank-16 adapter than shrink + expand, measured end to end.
+    int32_t const maxM = grid >= 8 ? kLoraGroupMidMaxM : 32;
     if (grid <= 0 || nbTargets <= 0 || nbTargets > kLoraGroupMaxTargets || M <= 0 || M > maxM || K % 8 != 0)
     {
         return plan;

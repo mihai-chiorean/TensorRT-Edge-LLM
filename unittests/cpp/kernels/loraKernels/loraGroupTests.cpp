@@ -574,8 +574,9 @@ TEST(LoraGroupLauncher, MultiRoundExpandMatchesReference)
 }
 
 //! Short prefill is one cooperative launch per group under the Orin shared-memory budget, for every
-//! Gemma 4 E4B group: up to 64 rows on 16 SMs (AGX Orin), up to 32 rows on 8 SMs (Orin NX), with 2
-//! row tiles up to 32 rows and 4 above. Wider prefills keep the shrink + expand path.
+//! Gemma 4 E4B group: up to 64 rows on 8 SMs (Orin NX) and 16 SMs (AGX Orin), up to 32 rows on
+//! smaller grids, with 2 row tiles up to 32 rows and 4 above. Wider prefills keep the shrink +
+//! expand path.
 TEST(LoraGroupPlan, ShortPrefillIsOneLaunch)
 {
     constexpr size_t kOrinBudget = 160 * 1024;
@@ -596,21 +597,16 @@ TEST(LoraGroupPlan, ShortPrefillIsOneLaunch)
         int32_t const n = static_cast<int32_t>(targets.size());
         for (int32_t const grid : {8, 16})
         {
-            int32_t const maxM = grid >= 16 ? 64 : 32;
-            for (int32_t const M : {17, 28, 32, 33, 64})
+            for (int32_t const M : {17, 28, 32, 33, 46, 64})
             {
                 LoraGroupPlan const plan = planLoraGroup(M, g.K, targets.data(), n, grid, kOrinBudget);
-                if (M > maxM)
-                {
-                    EXPECT_FALSE(plan.fused) << "grid " << grid << " M " << M;
-                    continue;
-                }
                 EXPECT_TRUE(plan.fused) << "K " << g.K << " N0 " << g.N[0] << " grid " << grid << " M " << M;
                 EXPECT_EQ(plan.rowTiles, M <= 32 ? 2 : 4);
                 EXPECT_LE(plan.smemBytes, kOrinBudget);
             }
-            EXPECT_FALSE(planLoraGroup(maxM + 1, g.K, targets.data(), n, grid, kOrinBudget).fused);
+            EXPECT_FALSE(planLoraGroup(65, g.K, targets.data(), n, grid, kOrinBudget).fused);
         }
+        EXPECT_FALSE(planLoraGroup(33, g.K, targets.data(), n, 4, kOrinBudget).fused);
     }
 }
 
@@ -640,7 +636,9 @@ TEST(LoraGroupLauncher, ShortPrefillOnEightSmsMatchesReference)
     };
     cudaStream_t stream{};
     CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    for (Case const& c : {Case{28, 2560, {10240, 10240}}, Case{24, 10240, {2560}}, Case{32, 2560, {2048, 512, 512}}})
+    for (Case const& c : {Case{28, 2560, {10240, 10240}}, Case{24, 10240, {2560}}, Case{32, 2560, {2048, 512, 512}},
+             Case{46, 2560, {10240, 10240}}, Case{64, 10240, {2560}}, Case{33, 2560, {4096, 1024, 1024}},
+             Case{57, 4096, {2560}}})
     {
         int32_t const n = static_cast<int32_t>(c.N.size());
         std::vector<__half> const x = fill(static_cast<size_t>(c.M) * c.K, 0.5f);
