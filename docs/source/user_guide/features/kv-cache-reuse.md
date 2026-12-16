@@ -179,11 +179,47 @@ the distinct base KV pages that pinned records hold. Pages shared by several
 pinned records count once. Pinning a record past the cap releases the least
 recently used pins until the total fits; the records stay cached, unpinned.
 On the server the default, `-1`, is a quarter of the page pool, which leaves
-three quarters for live requests; `0` disables pinning. Only requests that set
-the field ask for pins, so a server pins nothing by default. In the C++
+three quarters for live requests; `0` disables pinning. Only prefix warm-up
+(below) asks for pins, so a server without it pins nothing. In the C++
 `ContextCacheConfig`, `maxPinnedBasePages` defaults to `0` (off). `/health` reports `pinned_records`,
 `pinned_base_pages`, `pinned_base_page_limit`, `pin_releases` and
 `pinned_record_evictions` under `context_cache`.
+
+## Prefix Warm-Up
+
+The OpenAI-compatible server can compute shared prompt prefixes into the cache
+while it is idle, so the first request after a restart reuses them:
+
+```bash
+python -m tensorrt_edgellm.server /path/to/model \
+  --enable-context-reuse \
+  --prefix-warmup-dir /var/lib/edgellm/warmup
+```
+
+A shared prefix is the part of the prompt that the leading system or developer
+messages, the tools and the LoRA adapter decide. After
+`--prefix-warmup-min-requests` (default 2) chat requests with the same one, the
+server derives its token ids as the common part of two renders that differ only
+in a synthetic user message, so no user turn is ever stored, and writes them to
+`prefix-warmup.json` in the directory. It keeps the
+`--prefix-warmup-max-prefixes` (default 4) most recently used prefixes.
+
+Warm-up runs only when no client request is running or waiting and none has
+finished in the last second. By default it computes each prefix in one
+prefill-only request and pins it, so the cached pages are the same as after a
+cold first request and greedy replies do not change. A client request that
+arrives during warm-up waits for the request in progress, which takes as long
+as a cold prefill of the prefix. `--prefix-warmup-chunk-pages N` splits the
+work into requests of N 128-token pages and bounds that wait to one of them,
+but pages computed in chunks differ in the last bits from pages computed in
+one prefill, so a few greedy replies can change.
+
+`POST /v1/cache/warm` takes a chat completion body and queues its shared prefix
+regardless of how often it was seen; `?wait=true` returns after it is warmed.
+`/health` reports `prefix_warmup`: `state` (`idle`, `pending`, `in_progress` or
+`done`), the prefixes kept and warmed, `tokens_warmed`, the warm-up requests
+sent and the longest of them (the most a client request waits for one), the
+last duration and the last error.
 
 ## Configuring the Encoder Embedding Cache
 

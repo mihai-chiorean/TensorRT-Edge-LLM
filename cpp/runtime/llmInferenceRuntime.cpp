@@ -45,10 +45,10 @@ RuntimeResources singleDeviceResources(cudaStream_t stream)
 
 LLMInferenceRuntime::LLMInferenceRuntime(DeploymentOptions options, cudaStream_t stream)
 {
-    auto artifacts = std::make_unique<ModelArtifacts>(ModelArtifacts::loadFromEngineDir(options.engineDir,
-        options.draftingConfig, options.checkpointDir, options.draftCheckpointDir, options.contextCacheConfig.enabled,
-        stream, options.runtimeCachePath, options.offloadEmbedding, {}, options.requiresSeatedAdmission,
-        options.embeddingTableResidency));
+    auto artifacts = std::make_unique<ModelArtifacts>(
+        ModelArtifacts::loadFromEngineDir(options.engineDir, options.draftingConfig, options.checkpointDir,
+            options.draftCheckpointDir, options.contextCacheConfig.enabled, stream, options.runtimeCachePath,
+            options.offloadEmbedding, {}, options.requiresSeatedAdmission, options.embeddingTableResidency));
     initializeCoordinator(std::move(options), singleDeviceResources(stream), std::move(artifacts));
 }
 
@@ -185,6 +185,12 @@ std::vector<int32_t> LLMInferenceRuntime::countPromptTokens(LLMGenerationRequest
 {
     ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
     return mCoordinator->countPromptTokens(request);
+}
+
+std::vector<std::vector<int32_t>> LLMInferenceRuntime::promptTokenIds(LLMGenerationRequest const& request) const
+{
+    ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");
+    return mCoordinator->promptTokenIds(request);
 }
 
 void LLMInferenceRuntime::setActionNoiseSeed(int32_t seed)

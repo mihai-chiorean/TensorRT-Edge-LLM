@@ -156,11 +156,29 @@ async def health(request: Request):
         "cuda_graphs": cuda_graphs,
         "degraded": degraded,
     }
+    warmup = getattr(client, "prefix_warmup", None)
+    if warmup is not None:
+        body["prefix_warmup"] = warmup.status()
     if not healthy:
         # The engine fails every request until the server restarts; 503 lets a liveness probe act on it.
         body["reason"] = engine["unavailable_reason"]
         return JSONResponse(status_code=503, content=body)
     return body
+
+
+@router.post("/v1/cache/warm")
+async def warm_cache(request: Request,
+                     body: ChatCompletionRequest,
+                     wait: bool = False):
+    """Queue the shared prefix of a chat request (its leading system or
+    developer messages, tools and adapter) for idle-time warm-up."""
+    client = request.app.state.engine_client
+    prepared = request.app.state.openai_serving_chat.prepare_request(body)
+    result = await client.warm_prefix(body.messages,
+                                      prepared.tool_config,
+                                      prepared.sampling,
+                                      wait=wait)
+    return JSONResponse(status_code=200 if wait else 202, content=result)
 
 
 @router.get("/health/ready")

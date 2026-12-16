@@ -494,6 +494,39 @@ class ModelConfig:
 
 
 @dataclass(frozen=True)
+class PrefixWarmupConfig:
+    """Idle-time prefix warm-up; an empty ``state_dir`` disables it."""
+
+    state_dir: str = ""
+    max_prefixes: int = 4
+    min_requests: int = 2
+    #: Pages computed per warm-up request; 0 computes a prefix in one.
+    chunk_pages: int = 0
+    #: Quiet time after the last client request before a warm-up request.
+    idle_seconds: float = 1.0
+
+    def __post_init__(self) -> None:
+        for name in ("max_prefixes", "min_requests"):
+            value = getattr(self, name)
+            if isinstance(value,
+                          bool) or not isinstance(value, int) or value < 1:
+                raise ServerConfigError(
+                    f"prefix_warmup.{name} must be a positive integer")
+        if (isinstance(self.chunk_pages, bool)
+                or not isinstance(self.chunk_pages, int)
+                or self.chunk_pages < 0):
+            raise ServerConfigError(
+                "prefix_warmup.chunk_pages must be a non-negative integer")
+        if not math.isfinite(self.idle_seconds) or self.idle_seconds < 0:
+            raise ServerConfigError(
+                "prefix_warmup.idle_seconds must be non-negative")
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.state_dir)
+
+
+@dataclass(frozen=True)
 class ApiConfig:
     """HTTP protocol and request-lifecycle options."""
 
@@ -512,6 +545,7 @@ class ApiConfig:
     #: A request whose priority is below this is refused with HTTP 400. At
     #: most 0, so a request without a priority (0) is always accepted.
     min_request_priority: int = 0
+    prefix_warmup: PrefixWarmupConfig = PrefixWarmupConfig()
 
     def __post_init__(self) -> None:
         if self.max_queued_requests < 0:
@@ -613,6 +647,36 @@ def create_argument_parser(
         "--allow-remote-media",
         action="store_true",
         help="Fetch http(s) media URLs on the server (off by default)",
+    )
+    api.add_argument(
+        "--prefix-warmup-dir",
+        default="",
+        help="Directory where the server keeps the token ids of shared "
+        "prompt prefixes (leading system messages, tools and adapter) seen "
+        "in --prefix-warmup-min-requests requests, and computes them into "
+        "the context cache while idle, including after a restart. Requires "
+        "--enable-context-reuse. Default: disabled.",
+    )
+    api.add_argument(
+        "--prefix-warmup-max-prefixes",
+        type=_positive_int,
+        default=4,
+        help="Most recently used prefixes kept for warm-up (default: 4).",
+    )
+    api.add_argument(
+        "--prefix-warmup-min-requests",
+        type=_positive_int,
+        default=2,
+        help="Requests sharing a prefix before it is learned (default: 2).",
+    )
+    api.add_argument(
+        "--prefix-warmup-chunk-pages",
+        type=_non_negative_int,
+        default=0,
+        help="128-token pages computed per warm-up request; a client request "
+        "arriving during warm-up waits for at most one such request. 0 "
+        "computes each prefix in one request, giving the same pages as a "
+        "cold first request (default: 0).",
     )
     api.add_argument(
         "--min-request-priority",
@@ -992,5 +1056,14 @@ def parse_server_config(argv: Optional[Sequence[str]] = None,
         allow_remote_media=args.allow_remote_media,
         log_level=args.log_level,
         min_request_priority=args.min_request_priority,
+        prefix_warmup=PrefixWarmupConfig(
+            state_dir=args.prefix_warmup_dir,
+            max_prefixes=args.prefix_warmup_max_prefixes,
+            min_requests=args.prefix_warmup_min_requests,
+            chunk_pages=args.prefix_warmup_chunk_pages,
+        ),
     )
+    if api.prefix_warmup.enabled and not context_cache.enabled:
+        raise ServerConfigError(
+            "--prefix-warmup-dir requires --enable-context-reuse")
     return ServerConfig(model=model, api=api)

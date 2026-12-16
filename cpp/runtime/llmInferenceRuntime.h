@@ -102,6 +102,9 @@ public:
     /*! \brief Return the input size for an explicit text token-count request. */
     std::vector<int32_t> countPromptTokens(LLMGenerationRequest const& request) const;
 
+    /*! \brief Return the prompt token ids of a text request, as inference would prepare them. */
+    std::vector<std::vector<int32_t>> promptTokenIds(LLMGenerationRequest const& request) const;
+
     void setActionNoiseSeed(int32_t seed);
 
     /*! \brief Enable visual-token pruning for supported single-device VLM execution. */
