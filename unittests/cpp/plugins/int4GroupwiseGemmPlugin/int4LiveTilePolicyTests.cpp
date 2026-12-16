@@ -187,6 +187,74 @@ TEST(Int4LiveTilePolicyTest, OtherSm87DevicesKeepTheDefaultTable)
     }
 }
 
+// Given the device properties of an Orin NX 16 GB, including the smallest memory size that still counts as one,
+// When the M-tile group width of an INT4 GEMM launch is resolved for each compiled tile height,
+// Then one group covers 256 rows: 2 tiles of 128 rows, 4 of 64, 8 of 32 and 16 of 16.
+TEST(Int4LiveTilePolicyTest, OrinNx16IssuesMTilesInGroupsOf256Rows)
+{
+    for (Int4LiveTileDevice const device : {kOrinNx16, Int4LiveTileDevice{87, 8, kInt4LiveTileOrinNx16MinMemoryBytes}})
+    {
+        EXPECT_EQ(int4GemmMTileGroup(device, 128), 2);
+        EXPECT_EQ(int4GemmMTileGroup(device, 64), 4);
+        EXPECT_EQ(int4GemmMTileGroup(device, 32), 8);
+        EXPECT_EQ(int4GemmMTileGroup(device, 16), 16);
+        for (Int4GemmTile const& tile : kCompiledTiles)
+        {
+            EXPECT_EQ(int4GemmMTileGroup(device, tile.bM) * tile.bM, kInt4GemmOrinNx16GroupRows) << tile.bM;
+        }
+    }
+}
+
+// Given an Orin NX 16 GB and every row of its live-tile table,
+// When the launch for the largest row count of a row that ends at 256 rows or fewer is laid out,
+// Then it has no more M tiles than one group, so decode, verification and prefills up to 256 rows keep the
+// ungrouped order.
+TEST(Int4LiveTilePolicyTest, OrinNx16LaunchesUpTo256RowsFitOneGroup)
+{
+    Int4LiveTileTable const table = int4LiveTileTable(kOrinNx16);
+    ASSERT_GT(table.count, 0u);
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        Int4LiveTileRow const& row = table.rows[i];
+        if (row.maxM > kInt4GemmOrinNx16GroupRows)
+        {
+            continue;
+        }
+        int32_t const tiles = (row.maxM + row.tile.bM - 1) / row.tile.bM;
+        EXPECT_LE(tiles, int4GemmMTileGroup(kOrinNx16, row.tile.bM))
+            << "N=" << row.n << " K=" << row.k << " maxM=" << row.maxM;
+    }
+}
+
+// Given a tile taller than one group, or a tile height that is not positive,
+// When the group width is resolved on an Orin NX 16 GB,
+// Then it is 1, never 0.
+TEST(Int4LiveTilePolicyTest, OrinNx16GroupWidthIsAtLeastOne)
+{
+    EXPECT_EQ(int4GemmMTileGroup(kOrinNx16, 512), 1);
+    EXPECT_EQ(int4GemmMTileGroup(kOrinNx16, 0), 1);
+    EXPECT_EQ(int4GemmMTileGroup(kOrinNx16, -64), 1);
+}
+
+// Given devices on which the grouped order was not measured: the other SM87 modules and other compute capabilities
+// with the SM count and memory of an Orin NX 16 GB,
+// When the M-tile group width is resolved for any tile height,
+// Then it is 1, the ungrouped order.
+TEST(Int4LiveTilePolicyTest, UnmeasuredDevicesKeepTheUngroupedMTileOrder)
+{
+    for (Int4LiveTileDevice const device : {kAgxOrin32, kAgxOrin64, Int4LiveTileDevice{87, 8, 8 * kGiB},
+             Int4LiveTileDevice{87, 8, kInt4LiveTileOrinNx16MinMemoryBytes - 1}, Int4LiveTileDevice{87, 4, 4 * kGiB},
+             Int4LiveTileDevice{87, 16, 16 * kGiB}, Int4LiveTileDevice{86, 8, 16 * kGiB},
+             Int4LiveTileDevice{89, 8, 16 * kGiB}, Int4LiveTileDevice{120, 8, 16 * kGiB}})
+    {
+        for (int32_t const bM : {16, 32, 64, 128})
+        {
+            EXPECT_EQ(int4GemmMTileGroup(device, bM), 1)
+                << "SM" << device.smVersion << ", " << device.smCount << " SMs, " << device.memoryBytes;
+        }
+    }
+}
+
 TEST(Int4LiveTilePolicyTest, Sm87TablesAreWellFormed)
 {
     {

@@ -89,6 +89,12 @@ struct Int4LiveTileDevice
 inline constexpr int32_t kInt4LiveTileOrinNxSmCount{8};
 inline constexpr int64_t kInt4LiveTileOrinNx16MinMemoryBytes{int64_t{12} << 30};
 
+constexpr bool int4IsOrinNx16(Int4LiveTileDevice const& device) noexcept
+{
+    return device.smVersion == 87 && device.smCount == kInt4LiveTileOrinNxSmCount
+        && device.memoryBytes >= kInt4LiveTileOrinNx16MinMemoryBytes;
+}
+
 //! Measured table for a device; empty where nothing was measured, which leaves the
 //! choice to TensorRT's build-time timing. The tables of one compute capability list
 //! the same shapes, so an engine built on one device finds rows on another.
@@ -98,12 +104,31 @@ constexpr Int4LiveTileTable int4LiveTileTable(Int4LiveTileDevice const& device) 
     {
         return {};
     }
-    if (device.smCount == kInt4LiveTileOrinNxSmCount && device.memoryBytes >= kInt4LiveTileOrinNx16MinMemoryBytes)
+    if (int4IsOrinNx16(device))
     {
         return {detail::kInt4LiveTileSm87OrinNx16,
             sizeof(detail::kInt4LiveTileSm87OrinNx16) / sizeof(detail::kInt4LiveTileSm87OrinNx16[0])};
     }
     return {detail::kInt4LiveTileSm87, sizeof(detail::kInt4LiveTileSm87) / sizeof(detail::kInt4LiveTileSm87[0])};
+}
+
+//! Rows that one group of M tiles covers on Orin NX 16 GB (see int4GemmMTileGroup).
+inline constexpr int32_t kInt4GemmOrinNx16GroupRows{256};
+
+//! Number of M tiles of bM rows whose thread blocks the GEMM kernels issue together, over all N tiles,
+//! before they move to the next M tiles (the kernels' grouped-M rasterization width). 1 issues every M tile
+//! of an N tile in turn, which reads the whole activation operand once per N tile; a group reads only its
+//! own rows per N tile and the weights once per group. On Orin NX 16 GB the ungrouped order made the GEMMs
+//! take up to about twice as long above about 350 rows, and groups of 256 rows measured fastest. A launch of no
+//! more tiles than one group runs in the ungrouped order. The width only orders thread blocks, so the
+//! output does not depend on it. Other devices were not measured and keep 1.
+constexpr int32_t int4GemmMTileGroup(Int4LiveTileDevice const& device, int32_t bM) noexcept
+{
+    if (!int4IsOrinNx16(device) || bM <= 0)
+    {
+        return 1;
+    }
+    return std::max(int32_t{1}, kInt4GemmOrinNx16GroupRows / bM);
 }
 
 //! Tile for m rows of a (n, k, groupSize) problem, or nullptr when the table has
