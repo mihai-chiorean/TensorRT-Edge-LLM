@@ -284,6 +284,16 @@ struct LLMGenerationRequest
     //! deployment's pinned page limit (ContextCacheConfig::maxPinnedBasePages).
     bool contextCachePinPrefix{false};
 
+    //! When > 0, this request computes one chunk of a prefix of this many tokens whose earlier chunks earlier requests
+    //! computed with the same exactChunkPrefixId, and its prefill keeps the KV cache bit-identical to one prefill of
+    //! the whole prefix (ExactChunkPrefill in the plugin library). It applies to batch-1 prefills of handleRequest of
+    //! at least LLMRankRuntime::kExactChunkMinRows rows over an FP8 KV cache; other prefills compute the chunk
+    //! normally.
+    int64_t exactChunkPrefixTokens{0};
+    uint64_t exactChunkPrefixId{0};
+    //! Frees the prefix's FP16 history once this request finishes (its last chunk).
+    bool exactChunkRelease{false};
+
     //! Hybrid+spec boundary-replay tail length. Set to -1 to derive it with the native provider-template renderer.
     int32_t contextCacheReplayTailLength{0};
 

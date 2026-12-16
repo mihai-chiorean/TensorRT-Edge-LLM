@@ -54,8 +54,8 @@ class EvictionPlanner
 {
 public:
     //! Hybrid planner: base pages evicted from tree leaves, non-base resources evicted via records. mruRecord, when
-    //! present, is visited after every other record so a newly confirmed hit affects this simulation without mutating
-    //! real recency state before acquisition succeeds.
+    //! present, is visited after every other record of its pinning tier so a newly confirmed hit affects this
+    //! simulation without mutating real recency state before acquisition succeeds.
     static TreeEvictionPlan planWithTree(ResourceDemand const& demand, ResourcePools const& pools,
         BlockTree const& tree, CacheRecordStore const& records, std::vector<PageId> const& excludePages,
         std::optional<RecordId> mruRecord = std::nullopt);

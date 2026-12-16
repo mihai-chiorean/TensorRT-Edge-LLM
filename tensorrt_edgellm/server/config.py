@@ -504,6 +504,9 @@ class PrefixWarmupConfig:
     chunk_pages: int = 0
     #: Quiet time after the last client request before a warm-up request.
     idle_seconds: float = 1.0
+    #: Compute the chunks of a prefix so its cache pages equal those of one
+    #: request (FP16 history of earlier chunks, held while the prefix warms).
+    exact_chunks: bool = True
 
     def __post_init__(self) -> None:
         for name in ("max_prefixes", "min_requests"):
@@ -677,6 +680,16 @@ def create_argument_parser(
         "arriving during warm-up waits for at most one such request. 0 "
         "computes each prefix in one request, giving the same pages as a "
         "cold first request (default: 0).",
+    )
+    api.add_argument(
+        "--no-prefix-warmup-exact-chunks",
+        dest="prefix_warmup_exact_chunks",
+        action="store_false",
+        help="Compute warm-up chunks as ordinary continued prefills. By "
+        "default a prefix warmed in several requests gets the same cache "
+        "pages, and so the same replies, as one request: earlier chunks' "
+        "K/V are kept in FP16 (about 56 KiB per token on Gemma 4 E4B) until "
+        "the prefix is done. Applies to one-slot (blocking) servers.",
     )
     api.add_argument(
         "--min-request-priority",
@@ -1061,6 +1074,7 @@ def parse_server_config(argv: Optional[Sequence[str]] = None,
             max_prefixes=args.prefix_warmup_max_prefixes,
             min_requests=args.prefix_warmup_min_requests,
             chunk_pages=args.prefix_warmup_chunk_pages,
+            exact_chunks=args.prefix_warmup_exact_chunks,
         ),
     )
     if api.prefix_warmup.enabled and not context_cache.enabled:

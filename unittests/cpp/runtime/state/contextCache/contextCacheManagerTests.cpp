@@ -2160,3 +2160,51 @@ TEST(ContextCacheManagerTests, RecordLimitLetsARequestedPinReplaceAnOlderPin)
     EXPECT_FALSE(manager.records().contains(older.id));
     EXPECT_TRUE(manager.pinRecord(*result.record));
 }
+
+TEST(ContextCacheManagerTests, RecordLimitKeepsTheOlderPinWhenTheRequestedPinExceedsThePinLimit)
+{
+    // Given a one-record limit held by a pinned one-page record and a one-page pin limit
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{4, 0, 0, 0}, 1);
+    manager.setPinnedBasePageLimit(1);
+    PublishedRecord const older = publishPrivateRecord(manager, {kHASH_A});
+    ASSERT_TRUE(manager.pinRecord(older.id));
+
+    // When a two-page publication that asks for a pin arrives, which the pin limit cannot hold
+    CacheRequestLease lease = acquirePrivatePages(manager, 2);
+    PublishResult const result = manager.publish(
+        lease, PublishRequest{{kHASH_B, kHASH_C}, 2 * kPAGE_SIZE, std::nullopt, /*pinRequested=*/true});
+    lease.release();
+
+    // Then the older pinned record stays and the new record is not retained
+    EXPECT_EQ(result.status, PublishStatus::kPublished);
+    EXPECT_FALSE(result.record.has_value());
+    EXPECT_TRUE(manager.records().contains(older.id));
+    EXPECT_TRUE(manager.records().isPinned(older.id));
+    EXPECT_EQ(manager.baseIndex().lookup(kHASH_A), std::optional<PageId>{older.producerPages[0]});
+}
+
+TEST(ContextCacheManagerTests, PinningWithoutBasePagesPinsARecurrentCheckpoint)
+{
+    // Given a pure-recurrent deployment: no base pages, pinning on
+    constexpr BlockHash kEXACT_DIGEST{0x3131313131313131ULL, 0x4141414141414141ULL};
+    ContextCacheManager manager(kPAGE_SIZE, ResourceDemand{0, 0, 2, 0}, 2);
+    manager.setPinnedBasePageLimit(0, /*enabled=*/true);
+    AcquireResult acquired = manager.acquireHybrid({}, {}, /*inputTokenCount=*/3, /*hasAttention=*/false);
+    CacheRequestLease lease = takeLease(acquired);
+    std::optional<HybridSnapshotReservation> const snapshots = manager.reserveHybridSnapshots(lease, false);
+    ASSERT_TRUE(snapshots.has_value());
+    PublishResult const published
+        = manager.publishHybrid(lease, HybridPublishRequest{{}, HybridCheckpointKey{kEXACT_DIGEST, 3}, *snapshots});
+    manager.retireHybridSnapshotReservation(lease, *snapshots);
+    lease.release();
+    ASSERT_TRUE(published.record.has_value());
+
+    // When its checkpoint is pinned
+    // Then it is, holding no base pages
+    EXPECT_TRUE(manager.pinRecord(*published.record));
+    EXPECT_TRUE(manager.records().isPinned(*published.record));
+
+    // And turning pinning off releases it
+    manager.setPinnedBasePageLimit(0, /*enabled=*/false);
+    EXPECT_FALSE(manager.records().isPinned(*published.record));
+}

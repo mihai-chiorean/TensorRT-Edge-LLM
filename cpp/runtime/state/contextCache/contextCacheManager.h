@@ -248,6 +248,9 @@ public:
 
     //! Most distinct base pages pinned records may hold; 0 (the default) disables pinning.
     void setPinnedBasePageLimit(int32_t pages);
+    //! Most distinct base pages pinned records may hold, with pinning on or off independently of it: a deployment
+    //! without base pages (pure recurrent) pins records that hold none.
+    void setPinnedBasePageLimit(int32_t pages, bool enabled);
     int32_t pinnedBasePageLimit() const noexcept;
     //! Pin a published record so eviction takes it only after every unpinned record. A record with more base pages
     //! than the limit is not pinned. When the pinned records then hold more distinct base pages than the limit, the
@@ -278,6 +281,8 @@ private:
     void applyTreeEviction(TreeEvictionPlan const& plan, std::optional<RecordId> protectedRecord = std::nullopt);
     void releaseLeaseResource(CacheRequestLease& lease, ResourceId resource);
     void refreshPinnedCounts();
+    //! Whether pinRecord would pin @p record: pinning is on and the record fits the pinned page limit.
+    bool canPin(CacheRecord const& record) const noexcept;
 
     int32_t mPageSize{};
     std::optional<SwaCacheConfig> mSwaConfig;
@@ -289,6 +294,7 @@ private:
     CacheRecordStore mRecords;
     ContextCacheManagerMetrics mMetrics;
     int32_t mPinnedBasePageLimit{};
+    bool mPinningEnabled{false};
     int32_t mPinnedRecords{};
     int32_t mPinnedBasePages{};
 };

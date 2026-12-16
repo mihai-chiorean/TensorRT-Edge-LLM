@@ -116,6 +116,10 @@ public:
     char const* getDefaultDecodingStrategyName() const;
     metrics::LLMGenerationMetrics const& getGenerationMetrics() const;
     std::optional<ContextCacheMetrics> getContextCacheMetrics() const;
+    //! LLMRankRuntime::releaseExactChunkHistory() of the root rank.
+    bool releaseExactChunkHistory();
+    //! LLMRankRuntime::supportsExactChunks() of the root rank.
+    bool supportsExactChunks() const;
 
     //! Graph counters of the root rank, with the result of the last captureDecodingCUDAGraph() call.
     CudaGraphStats getCudaGraphStats() const;

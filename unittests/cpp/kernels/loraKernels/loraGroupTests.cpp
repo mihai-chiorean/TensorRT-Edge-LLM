@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
+#include "kernels/loraKernels/loraDeltaKernels.h"
 #include "kernels/loraKernels/loraGroupKernels.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -815,3 +817,93 @@ TEST(LoraGroupLauncher, DecodeAndShortPrefillShareOneStateAcrossReplays)
 }
 
 } // namespace
+
+// Given the Gemma 4 E4B down projection with a rank-16 adapter over a 4096-row prefill,
+// When rows 1024..1151 run alone as a 128-row launch with the split sized for 4096 rows (loraPrefillSplitRows),
+// Then they are bit-identical to the same rows of the 4096-row launch: a prefix computed in chunks gets the
+// prefill's summation order.
+TEST(LoraGroupLauncher, ChunkWithTheWholePrefillsSplitMatchesItBitForBit)
+{
+    constexpr int32_t kRows{4096};
+    constexpr int32_t kChunkStart{1024};
+    constexpr int32_t kChunkRows{128};
+    constexpr int32_t K{10240};
+    constexpr int32_t N{2560};
+    constexpr int32_t kRank{16};
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    auto filled = [&](size_t count, float scale) {
+        std::vector<__half> v(count);
+        for (auto& e : v)
+        {
+            e = __float2half(dist(gen) * scale);
+        }
+        return v;
+    };
+    std::vector<__half> const x = filled(static_cast<size_t>(kRows) * K, 0.5f);
+    std::vector<__half> const A = filled(static_cast<size_t>(K) * kRank, 0.05f);
+    std::vector<__half> const B = filled(static_cast<size_t>(kRank) * N, 0.05f);
+    std::vector<__half> const base = filled(static_cast<size_t>(kRows) * N, 1.f);
+
+    cudaStream_t stream{};
+    CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    auto upload = [&](std::vector<__half> const& h) {
+        void* d = nullptr;
+        EXPECT_EQ(cudaMalloc(&d, h.size() * sizeof(__half)), cudaSuccess);
+        EXPECT_EQ(cudaMemcpy(d, h.data(), h.size() * sizeof(__half), cudaMemcpyHostToDevice), cudaSuccess);
+        return d;
+    };
+    void* dx = upload(x);
+    void* dA = upload(A);
+    void* dB = upload(B);
+    void* dFull = upload(base);
+    void* dChunk = upload(base);
+    void* workspace = nullptr;
+    void* state = nullptr;
+    CUDA_OK(cudaMalloc(&workspace, loraGroupWorkspaceBytes(kRows, 1, kRank)));
+    CUDA_OK(cudaMalloc(&state, kLoraGroupStateBytes));
+    CUDA_OK(cudaMemset(state, 0, kLoraGroupStateBytes));
+    CUDA_OK(cudaDeviceSynchronize());
+
+    LoraTarget full{};
+    full.A = dA;
+    full.B = dB;
+    full.base = dFull;
+    full.out = dFull;
+    full.r = kRank;
+    full.N = N;
+    ASSERT_EQ(launchLoraGroup(dx, kRows, K, &full, 1, workspace, state, stream), 0);
+
+    size_t const chunkOffset = static_cast<size_t>(kChunkStart) * N;
+    LoraTarget chunk = full;
+    chunk.out = static_cast<__half*>(dChunk) + chunkOffset;
+    chunk.base = chunk.out;
+    loraPrefillSplitRows() = kRows;
+    int32_t const status = launchLoraGroup(static_cast<__half const*>(dx) + static_cast<size_t>(kChunkStart) * K,
+        kChunkRows, K, &chunk, 1, workspace, state, stream);
+    loraPrefillSplitRows() = 0;
+    ASSERT_EQ(status, 0);
+    CUDA_OK(cudaStreamSynchronize(stream));
+
+    size_t const count = static_cast<size_t>(kChunkRows) * N;
+    std::vector<__half> want(count), got(count);
+    CUDA_OK(cudaMemcpy(
+        want.data(), static_cast<__half*>(dFull) + chunkOffset, count * sizeof(__half), cudaMemcpyDeviceToHost));
+    CUDA_OK(cudaMemcpy(
+        got.data(), static_cast<__half*>(dChunk) + chunkOffset, count * sizeof(__half), cudaMemcpyDeviceToHost));
+    size_t mismatches = 0;
+    for (size_t e = 0; e < count; ++e)
+    {
+        uint16_t a{}, b{};
+        std::memcpy(&a, &want[e], sizeof(a));
+        std::memcpy(&b, &got[e], sizeof(b));
+        mismatches += a != b ? 1 : 0;
+    }
+    EXPECT_EQ(mismatches, 0U);
+
+    for (void* p : {dx, dA, dB, dFull, dChunk, workspace, state})
+    {
+        cudaFree(p);
+    }
+    cudaStreamDestroy(stream);
+}

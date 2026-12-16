@@ -1160,7 +1160,8 @@ ContextCacheCoordinator::ContextCacheCoordinator(ContextCacheConfig const& confi
     ELLM_CHECK(config.enabled, "ContextCacheCoordinator requires an enabled ContextCacheConfig");
     int32_t const basePagePool = mManager.pools().capacity(ResourceType::kBaseKvPage);
     mManager.setPinnedBasePageLimit(
-        config.maxPinnedBasePages < 0 ? basePagePool / 4 : std::min(config.maxPinnedBasePages, basePagePool));
+        config.maxPinnedBasePages < 0 ? basePagePool / 4 : std::min(config.maxPinnedBasePages, basePagePool),
+        config.maxPinnedBasePages != 0);
     if (isSpecDeployment())
     {
         bool const pagedSpecState = ownsPagedSpecState();
@@ -2225,6 +2226,10 @@ void ContextCacheCoordinator::recordPublication(PublishResult const& result, boo
     case PublishStatus::kPublished:
         ++mMetrics.committedPublications;
         ++mMetrics.publishedEndpoints;
+        if (!result.record.has_value())
+        {
+            ++mMetrics.discardedPublications;
+        }
         break;
     case PublishStatus::kExistingRecord:
         ++mMetrics.existingPublications;

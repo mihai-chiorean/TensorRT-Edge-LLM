@@ -30,6 +30,12 @@ namespace trt_edgellm
 namespace kernels
 {
 
+int64_t& loraPrefillSplitRows() noexcept
+{
+    static thread_local int64_t sRows{0};
+    return sRows;
+}
+
 namespace
 {
 
@@ -663,6 +669,7 @@ __global__ void __launch_bounds__(kStreamThreads)
 // partials fit loraAddWorkspaceBytes, and keep >= 128 K per split.
 int32_t largeSplit(int64_t M, int32_t K)
 {
+    M = std::max<int64_t>(M, loraPrefillSplitRows());
     int64_t const mTiles = (M + 63) / 64;
     int64_t const tiles = mTiles;
     int64_t s = (64 + tiles - 1) / tiles;

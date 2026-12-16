@@ -45,6 +45,10 @@ struct PrefillTargets
     int32_t n{0};
 };
 
+//! Row count the large-M shrink of this thread chooses its K split for when larger than the launch's M; 0 uses the
+//! launch's M. Rows of a launch then sum in the order a launch of that many rows uses.
+int64_t& loraPrefillSplitRows() noexcept;
+
 /*!
  * Prefill (any M) residual for n <= kPrefillMaxTargets targets sharing x: one split-K WMMA shrink
  * over [A_0 | A_1 | ...] that reads x once, then one streaming expand + add per target.

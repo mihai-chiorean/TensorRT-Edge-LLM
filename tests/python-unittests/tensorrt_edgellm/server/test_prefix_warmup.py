@@ -27,7 +27,8 @@ from tensorrt_edgellm.server.config import (ApiConfig, PrefixWarmupConfig,
                                             ServerConfigError,
                                             parse_server_config)
 from tensorrt_edgellm.server.parsing.tool_calling import validate_tool_request
-from tensorrt_edgellm.server.runtime.engine import SamplingParams
+from tensorrt_edgellm.server.runtime.engine import (SamplingParams,
+                                                    _restores_exact_lengths)
 
 PAGE_TOKENS = warmup_module.PAGE_TOKENS
 STATE_FILE = warmup_module.STATE_FILE
@@ -64,17 +65,41 @@ class _FakeEngine:
     def __init__(self, prefix_ids):
         self.prefix_ids = prefix_ids
         self.chunks = []
+        self.exact = []
         self.busy = False
         self.fail = False
+        self.after_chunk = None
+        # Reclaimed-page counter, or None for a cache that has none; evict_before(call) runs before a request's
+        # lease is taken, where a client request could evict pages.
+        self.reclaimed = None
+        self.evict_before = None
+        self.calls = 0
 
     async def ids_for(self, template, probe):
         return self.prefix_ids + [ord(char) for char in probe]
 
-    async def run_chunk(self, token_ids, lora_name, pin):
+    async def run_chunk(self,
+                        token_ids,
+                        lora_name,
+                        pin,
+                        exact=None,
+                        reclaims=None,
+                        cached_tokens=0):
         if self.fail:
             raise RuntimeError("engine refused")
+        self.calls += 1
+        if self.evict_before is not None:
+            self.evict_before(self.calls)
+        if reclaims is not None and self.reclaimed != reclaims:
+            raise warmup_module.CacheReclaimed()
         self.chunks.append((len(token_ids), lora_name, pin))
+        self.exact.append(exact)
         await asyncio.sleep(0)
+        if self.after_chunk is not None:
+            hooked = self.after_chunk(len(self.chunks))
+            if asyncio.iscoroutine(hooked):
+                await hooked
+        return self.reclaimed
 
 
 def _warmup(tmp_path, engine, **overrides):
@@ -202,6 +227,110 @@ def test_restarted_server_warms_the_persisted_prefix_without_a_client(
     # Then the persisted ids are warmed without re-deriving them
     assert restarted.chunks[-1] == (2 * PAGE_TOKENS + 3, "tools", True)
     assert len(restarted.chunks) == 2
+
+
+def test_a_known_template_is_rendered_again_before_each_warm_up(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(2))
+
+    async def exercise():
+        warmup = _warmup(tmp_path, engine)
+        warmup.start()
+        key = warmup.request(_template([_SYSTEM]))
+        await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        # Given a template that reads the clock and renders differently now
+        engine.prefix_ids = _prefix_tokens(3)
+        # When the prefix is warmed again
+        key = warmup.request(_template([_SYSTEM]))
+        outcome = await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+        return outcome
+
+    # Then the second warm-up sends the prefix as rendered now
+    assert asyncio.run(exercise()) == warmup_module.WARMED
+    assert engine.chunks[-1] == (3 * PAGE_TOKENS + 3, "tools", True)
+
+
+@pytest.mark.parametrize("renders_now, chunks", [(2, 2), (3, 5)])
+def test_a_restored_prefix_is_rendered_again_once_a_request_brings_its_template(
+        tmp_path, renders_now, chunks):
+    engine = _FakeEngine(_prefix_tokens(2))
+
+    async def learn():
+        warmup = _warmup(tmp_path, engine)
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+
+    asyncio.run(learn())
+    restarted = _FakeEngine(prefix_ids=None)
+
+    async def restart():
+        warmup = _warmup(tmp_path, restarted)
+        warmup.load()
+        warmup.start()
+        await _settle(warmup, lambda: warmup.status()["state"] == "done")
+        # Given a prefix warmed from its stored ids after a restart, whose
+        # template renders the same or a longer prefix today
+        restarted.prefix_ids = _prefix_tokens(renders_now)
+        # When a client request brings its template
+        warmup.observe(_template([_SYSTEM, {"role": "user", "content": "x"}]))
+        await _settle(
+            warmup, lambda: all(prefix.warmed and not prefix.recheck
+                                for prefix in warmup._prefixes.values()))
+        await warmup.stop()
+
+    asyncio.run(restart())
+    # Then it is warmed again only if the rendering changed
+    assert len(restarted.chunks) == chunks
+    assert restarted.chunks[-1][0] == renders_now * PAGE_TOKENS + 3
+
+
+def test_inflight_batching_turns_prefix_warmup_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(1))
+    # Given an in-flight batching engine, where clients can evict a
+    # prefix's pages during its warm-up
+    llm._engine = object()
+    config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+        state_dir=str(tmp_path), idle_seconds=0.0))
+
+    async def exercise():
+        client = engine_client_module.EngineClient(llm, config)
+        try:
+            return client._warmup
+        finally:
+            llm._engine = None
+            await client.close()
+
+    # When the server starts with warm-up enabled
+    # Then warm-up is off
+    assert asyncio.run(exercise()) is None
+
+
+def test_cancelled_waits_leave_no_waiter_behind(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(1))
+    # Given a server too busy to warm a requested prefix
+    engine.busy = True
+
+    async def exercise():
+        warmup = _warmup(tmp_path, engine)
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        # When many waits on it are cancelled
+        for _ in range(50):
+            task = asyncio.ensure_future(warmup.wait_warmed(key))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        left = dict(warmup._waiters)
+        await warmup.stop()
+        return left
+
+    # Then none of them is kept
+    assert asyncio.run(exercise()) == {}
 
 
 def test_warm_up_waits_while_a_client_request_runs(tmp_path):
@@ -426,9 +555,9 @@ def test_waiting_on_a_prefix_that_is_dropped_returns(tmp_path):
         await asyncio.sleep(0)
         # When a newer prefix displaces it
         warmup.request(_template([{"role": "system", "content": "b"}]))
-        # Then the wait ends instead of hanging
-        await asyncio.wait_for(waiter, 1)
-        await warmup.wait_warmed("unknown")
+        # Then the wait ends instead of hanging, and says the prefix was dropped
+        assert await asyncio.wait_for(waiter, 1) == warmup_module.DROPPED
+        assert await warmup.wait_warmed("unknown") == warmup_module.DROPPED
 
     asyncio.run(exercise())
 
@@ -545,3 +674,533 @@ def test_a_prefix_displaced_while_waiting_for_idle_is_not_warmed(tmp_path):
     asyncio.run(exercise())
     # Then only the retained prefix is computed
     assert len(engine.chunks) == 1
+
+
+def test_exact_chunks_name_the_whole_prefix_and_release_on_the_last(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=1),
+                              ids_for=engine.ids_for,
+                              run_chunk=engine.run_chunk,
+                              busy=lambda: False,
+                              exact_chunks=True)
+        # Given exact chunks and a three-page prefix
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        outcome = await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+        return outcome, warmup.status()
+
+    outcome, status = asyncio.run(exercise())
+    # Then every request names the whole prefix under one id, and only the last frees the history
+    total = len(engine.prefix_ids)
+    assert outcome == warmup_module.WARMED
+    assert [(exact.prefix_tokens, exact.release)
+            for exact in engine.exact] == [(total, False), (total, False),
+                                           (total, True)]
+    assert len({exact.prefix_id for exact in engine.exact}) == 1
+    assert status["exact_chunks"] is True
+
+
+def test_a_prefix_in_one_request_is_not_an_exact_chunk(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=0),
+                              ids_for=engine.ids_for,
+                              run_chunk=engine.run_chunk,
+                              busy=lambda: False,
+                              exact_chunks=True)
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+
+    asyncio.run(exercise())
+    assert engine.exact == [None]
+
+
+def test_a_prefix_starts_over_when_the_cache_reclaims_pages_between_requests(
+        tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+    released = []
+
+    # Given a client request that evicts two pages between the warm-up's second and third requests
+    engine.reclaimed = 0
+
+    def evict(call):
+        if call == 3:
+            engine.reclaimed += 2
+
+    engine.evict_before = evict
+
+    async def release():
+        released.append(True)
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=1),
+                              ids_for=engine.ids_for,
+                              run_chunk=engine.run_chunk,
+                              busy=lambda: False,
+                              release_exact=release,
+                              exact_chunks=True)
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        outcome = await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+        return outcome
+
+    # When the warm-up continues
+    outcome = asyncio.run(exercise())
+    # Then it starts over from the first page instead of sending the third
+    # request, which could recompute every evicted page at once
+    assert outcome == warmup_module.WARMED
+    assert [length for length, _, _ in engine.chunks] == [
+        PAGE_TOKENS, 2 * PAGE_TOKENS, PAGE_TOKENS, 2 * PAGE_TOKENS,
+        3 * PAGE_TOKENS + 3
+    ]
+    assert len({exact.prefix_id for exact in engine.exact}) == 1
+    assert released == []
+
+
+def test_a_prefix_the_cache_keeps_evicting_fails_and_frees_its_history(
+        tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+    released = []
+    engine.reclaimed = 0
+
+    def evict(_call):
+        engine.reclaimed += 1
+
+    engine.evict_before = evict
+
+    async def release():
+        released.append(True)
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=1),
+                              ids_for=engine.ids_for,
+                              run_chunk=engine.run_chunk,
+                              busy=lambda: False,
+                              release_exact=release,
+                              exact_chunks=True)
+        # Given a cache that reclaims pages between every two requests
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        outcome = await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+        return outcome, warmup.status()
+
+    outcome, status = asyncio.run(exercise())
+    # Then the warm-up gives up after a bounded number of restarts, reports it, and frees the FP16 history
+    assert outcome == warmup_module.FAILED
+    assert "evicting" in status["last_error"]
+    assert len(engine.chunks) == 1 + warmup_module._MAX_RESTARTS
+    assert all(length == PAGE_TOKENS for length, _, _ in engine.chunks)
+    assert released == [True]
+
+
+def test_exact_history_is_freed_when_the_prefix_is_displaced_midway(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+    released = []
+
+    async def release():
+        released.append(True)
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=1,
+                                                 max_prefixes=1),
+                              ids_for=engine.ids_for,
+                              run_chunk=engine.run_chunk,
+                              busy=lambda: False,
+                              release_exact=release,
+                              exact_chunks=True)
+        first = warmup.request(_template([{"role": "system", "content": "a"}]))
+        # Given a newer prefix that displaces the first after its first request
+        engine.after_chunk = lambda count: count == 1 and warmup.request(
+            _template([{
+                "role": "system",
+                "content": "b"
+            }]))
+        waiter = asyncio.ensure_future(warmup.wait_warmed(first))
+        warmup.start()
+        outcome = await asyncio.wait_for(waiter, 2)
+        await _settle(warmup, lambda: warmup.status()["state"] == "done")
+        await warmup.stop()
+        return outcome
+
+    outcome = asyncio.run(exercise())
+    # Then the first prefix's requests stop, its history is freed, and its waiter hears it was dropped
+    assert outcome == warmup_module.DROPPED
+    assert released == [True]
+    assert engine.exact[0].prefix_id != engine.exact[-1].prefix_id
+
+
+def test_a_prefix_shorter_than_a_page_is_warmed_when_the_cache_restores_exact_lengths(
+        tmp_path):
+    assert chunk_ends(50, 1, partial=True) == [50]
+    assert chunk_ends(50, 1) == []
+    for partial in (False, True):
+        engine = _FakeEngine(list(range(1000, 1050)))
+
+        async def exercise():
+            warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(
+                tmp_path / str(partial)),
+                                                     idle_seconds=0.0,
+                                                     chunk_pages=1),
+                                  ids_for=engine.ids_for,
+                                  run_chunk=engine.run_chunk,
+                                  busy=lambda: False,
+                                  partial_prefixes=partial)
+            key = warmup.request(_template([_SYSTEM]))
+            warmup.start()
+            await asyncio.wait_for(warmup.wait_warmed(key), 2)
+            await warmup.stop()
+            return warmup.status()
+
+        status = asyncio.run(exercise())
+        # Then a hybrid model gets the 50-token prefix in one pinned request; an attention-only model none
+        if partial:
+            assert engine.chunks == [(50, "tools", True)]
+            assert status["tokens_warmed"] == 50
+        else:
+            assert engine.chunks == []
+
+
+def test_engine_client_sends_exact_chunks_when_the_engine_supports_them(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    sent = {}
+    for supported in (True, False):
+        llm = _WarmupLLM(_prefix_tokens(2))
+        llm.supports_exact_chunks = supported
+        config = ApiConfig(
+            prefix_warmup=PrefixWarmupConfig(state_dir=str(tmp_path /
+                                                           str(supported)),
+                                             idle_seconds=0.0,
+                                             chunk_pages=1))
+
+        async def exercise():
+            client = engine_client_module.EngineClient(llm, config)
+            llm.client = client
+            client.start()
+            result = await client.warm_prefix(
+                [_SYSTEM],
+                validate_tool_request([_SYSTEM], _TOOLS),
+                SamplingParams(lora_name="tools"),
+                wait=True)
+            await client.close()
+            return result
+
+        result = asyncio.run(exercise())
+        assert result["outcome"] == warmup_module.WARMED
+        sent[supported] = llm.completed
+
+    # Then an engine that supports them gets the whole prefix's length and id on every request, release on the last
+    total = 2 * PAGE_TOKENS + 3
+    assert [(request.exact_chunk_prefix_tokens, request.exact_chunk_release)
+            for request in sent[True]] == [(total, False), (total, True)]
+    assert sent[True][0].exact_chunk_prefix_id == sent[True][
+        1].exact_chunk_prefix_id != 0
+    # And an engine that does not gets ordinary requests
+    assert not any(
+        hasattr(request, "exact_chunk_prefix_tokens")
+        for request in sent[False])
+
+
+def test_warm_endpoint_reports_a_failed_warm_up_with_500(
+        tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from tensorrt_edgellm.server.api.app import create_app
+
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(1))
+    llm.lora_names = lambda: ["tools"]
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("engine refused")
+
+    llm._complete_prepared_request = refuse
+    config = ApiConfig(enable_auto_tool_choice=True,
+                       prefix_warmup=PrefixWarmupConfig(
+                           state_dir=str(tmp_path), idle_seconds=0.0))
+    client = engine_client_module.EngineClient(llm, config)
+    llm.client = client
+
+    with TestClient(create_app(client, config)) as http:
+        # Given a prefix whose warm-up request fails
+        response = http.post("/v1/cache/warm?wait=true",
+                             json={
+                                 "model": "fake",
+                                 "lora_name": "tools",
+                                 "messages": [_SYSTEM],
+                                 "tools": _TOOLS,
+                             })
+
+    # Then waiting for it does not report success
+    assert response.status_code == 500
+    assert response.json()["outcome"] == warmup_module.FAILED
+    assert "engine refused" in response.json()["last_error"]
+
+
+def test_cli_turns_exact_chunks_off():
+    assert PrefixWarmupConfig().exact_chunks is True
+    config = parse_server_config([
+        "model", "--enable-context-reuse", "--prefix-warmup-dir", "state",
+        "--no-prefix-warmup-exact-chunks"
+    ])
+    assert config.api.prefix_warmup.exact_chunks is False
+
+
+def test_warmup_request_checks_reclaimed_pages_while_holding_its_lease(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(1))
+    counter = SimpleNamespace(reclaimed_base_kv_pages=5)
+    llm.get_context_cache_metrics = lambda: counter
+    config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+        state_dir=str(tmp_path), idle_seconds=0.0))
+
+    async def exercise():
+        client = engine_client_module.EngineClient(llm, config)
+        llm.client = client
+        # Given the cache reclaimed pages since the previous request's count
+        with pytest.raises(warmup_module.CacheReclaimed):
+            await client._run_warmup_request(list(range(10)), "tools", False,
+                                             None, 3)
+        refused = len(llm.completed)
+        # When the count is unchanged, the request runs and returns the count read before its lease is released
+        after = await client._run_warmup_request(list(range(10)), "tools",
+                                                 False, None, 5)
+        await client.close()
+        return refused, after
+
+    refused, after = asyncio.run(exercise())
+    # Then the evicted case sends no request
+    assert refused == 0
+    assert after == 5
+    assert len(llm.completed) == 1
+
+
+def test_warmup_request_reports_a_previous_chunk_that_was_not_kept(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(2))
+    complete = llm._complete_prepared_request
+
+    # Given a cache that dropped the previous request's publication within that request
+    def run(request, params, tool_config, **kwargs):
+        complete(request, params, tool_config, **kwargs)
+        return SimpleNamespace(reused_prompt_tokens=0)
+
+    llm._complete_prepared_request = run
+    config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+        state_dir=str(tmp_path), idle_seconds=0.0))
+
+    async def exercise():
+        client = engine_client_module.EngineClient(llm, config)
+        llm.client = client
+        # When the next request expected 256 cached tokens
+        with pytest.raises(warmup_module.CachePublicationLost):
+            await client._run_warmup_request(list(range(3 * PAGE_TOKENS)),
+                                             "tools", False, None, None,
+                                             2 * PAGE_TOKENS)
+        # And one replayed page is not a loss
+        assert await client._run_warmup_request(list(range(2 * PAGE_TOKENS)),
+                                                "tools", False, None, None,
+                                                PAGE_TOKENS) is None
+        # Then the warm-up hears it; a first request expects none
+        assert await client._run_warmup_request(list(range(PAGE_TOKENS)),
+                                                "tools", False) is None
+        await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_an_obsolete_attempt_leaves_the_waiters_of_a_requeued_prefix(tmp_path):
+    engine = _FakeEngine(_prefix_tokens(2))
+    seen = {}
+
+    async def exercise():
+        warmup = _warmup(tmp_path, engine, max_prefixes=1, chunk_pages=1)
+        a = [{"role": "system", "content": "a"}]
+        b = [{"role": "system", "content": "b"}]
+        key = warmup.request(_template(a))
+
+        # Given A displaced by B after A's first request, then queued again with a waiter
+        async def requeue(count):
+            if count == 1:
+                warmup.request(_template(b))
+                warmup.request(_template(a))
+                seen["waiter"] = asyncio.ensure_future(warmup.wait_warmed(key))
+                await asyncio.sleep(0)
+
+        engine.after_chunk = requeue
+        warmup.start()
+        await asyncio.sleep(0)
+        # When the first attempt at A stops
+        outcome = await asyncio.wait_for(seen_waiter(seen), 2)
+        await warmup.stop()
+        return outcome
+
+    async def seen_waiter(state):
+        while "waiter" not in state:
+            await asyncio.sleep(0)
+        return await state["waiter"]
+
+    # Then the new A's waiter hears the outcome of the new A
+    assert asyncio.run(exercise()) == warmup_module.WARMED
+
+
+def test_a_cache_that_drops_warm_up_publications_fails_the_prefix_at_once(
+        tmp_path):
+    engine = _FakeEngine(_prefix_tokens(3))
+
+    async def lost(token_ids,
+                   lora_name,
+                   pin,
+                   exact=None,
+                   reclaims=None,
+                   cached_tokens=0):
+        await engine.run_chunk(token_ids, lora_name, pin, exact, reclaims,
+                               cached_tokens)
+        if cached_tokens:
+            raise warmup_module.CachePublicationLost()
+
+    async def exercise():
+        warmup = PrefixWarmup(PrefixWarmupConfig(state_dir=str(tmp_path),
+                                                 idle_seconds=0.0,
+                                                 chunk_pages=1),
+                              ids_for=engine.ids_for,
+                              run_chunk=lost,
+                              busy=lambda: False)
+        # Given a cache that keeps no warm-up publication
+        key = warmup.request(_template([_SYSTEM]))
+        warmup.start()
+        outcome = await asyncio.wait_for(warmup.wait_warmed(key), 2)
+        await warmup.stop()
+        return outcome, warmup.status()
+
+    outcome, status = asyncio.run(exercise())
+    # Then the prefix fails after its second request instead of growing every retry
+    assert outcome == warmup_module.FAILED
+    assert "did not keep" in status["last_error"]
+    assert [length for length, _, _ in engine.chunks
+            ] == [PAGE_TOKENS, 2 * PAGE_TOKENS]
+
+
+def test_warmup_request_reports_a_publication_the_record_limit_discarded(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(1))
+    counts = SimpleNamespace(evicted_records=0, discarded_publications=0)
+    llm.get_context_cache_metrics = lambda: counts
+    complete = llm._complete_prepared_request
+
+    # Given a record limit that discards the warm-up's own publication
+    def run(request, params, tool_config, **kwargs):
+        complete(request, params, tool_config, **kwargs)
+        counts.discarded_publications += 1
+
+    llm._complete_prepared_request = run
+    config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+        state_dir=str(tmp_path), idle_seconds=0.0))
+
+    async def exercise():
+        client = engine_client_module.EngineClient(llm, config)
+        llm.client = client
+        # When its only (pinned) request runs
+        with pytest.raises(warmup_module.CachePublicationLost):
+            await client._run_warmup_request(list(range(PAGE_TOKENS + 3)),
+                                             "tools", True)
+        await client.close()
+
+    # Then the warm-up does not count the prefix as warmed
+    asyncio.run(exercise())
+
+
+def test_warmup_request_reports_a_publication_skipped_for_want_of_a_snapshot(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_client_module, "_capabilities_for",
+                        _capabilities)
+    llm = _WarmupLLM(_prefix_tokens(1))
+    counts = SimpleNamespace(evicted_records=0,
+                             discarded_publications=0,
+                             hybrid_snapshot_pressure_skips=0)
+    llm.get_context_cache_metrics = lambda: counts
+    complete = llm._complete_prepared_request
+
+    # Given a snapshot pool with no free snapshot for the warm-up's endpoint
+    def run(request, params, tool_config, **kwargs):
+        complete(request, params, tool_config, **kwargs)
+        counts.hybrid_snapshot_pressure_skips += 1
+
+    llm._complete_prepared_request = run
+    config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+        state_dir=str(tmp_path), idle_seconds=0.0))
+
+    async def exercise():
+        client = engine_client_module.EngineClient(llm, config)
+        llm.client = client
+        # When its only (pinned) request runs without publishing
+        with pytest.raises(warmup_module.CachePublicationLost):
+            await client._run_warmup_request(list(range(PAGE_TOKENS + 3)),
+                                             "tools", True)
+        await client.close()
+
+    # Then the warm-up does not count the prefix as warmed
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("config, speculative, expected", [
+    ({}, False, False),
+    ({
+        "num_linear_attn_layers": 18
+    }, False, True),
+    ({
+        "num_linear_attn_layers": 0,
+        "num_conv_only_layers": 10
+    }, False, True),
+    ({
+        "num_linear_attn_layers": 18
+    }, True, False),
+])
+def test_prompts_of_any_length_are_reused_only_from_snapshots_without_speculation(
+        config, speculative, expected):
+    # Given an engine config with (or without) snapshot-backed base state
+    # When the server classifies the deployment
+    # Then convolution-only bases (LFM2) count too, and speculative
+    # deployments, which publish only past the first page, do not
+    assert _restores_exact_lengths(config, speculative) is expected
+
+
+def test_a_named_system_message_is_part_of_the_prefix():
+    plain = _template([{"role": "system", "content": "Be brief."}])
+    named = _template([{
+        "role": "system",
+        "content": "Be brief.",
+        "name": "house"
+    }])
+    assert named.messages == [{
+        "role": "system",
+        "content": "Be brief.",
+        "name": "house"
+    }]
+    assert named.key() != plain.key()

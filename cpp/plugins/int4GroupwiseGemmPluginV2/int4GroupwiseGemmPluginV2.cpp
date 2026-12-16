@@ -21,7 +21,9 @@
 #include "cuteDslInt4Gemv.h"
 #include "int4GemvDispatchPolicy.h"
 #include "int4LiveTilePolicy.h"
+#include "plugins/utils/exactChunkPrefill.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdlib>
@@ -268,6 +270,11 @@ void Int4GroupwiseGemmPluginV2::resolveLiveTiles() noexcept
 int32_t Int4GroupwiseGemmPluginV2::selectVariant([[maybe_unused]] int32_t m) const noexcept
 {
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
+    if (m > 1)
+    {
+        // A chunk of an exact chunked prefix runs the variant (and so the split-K summation order) of the whole prefix.
+        m = static_cast<int32_t>(std::max<int64_t>(m, ExactChunkPrefill::instance().rowsHint()));
+    }
     int32_t const numVariants = cuteDslInt4NumVariants();
     int32_t const pinned = int4PinnedTactic(tilePins(), mGemmN, mGemmK);
     if (pinned > 0 && pinned <= numVariants

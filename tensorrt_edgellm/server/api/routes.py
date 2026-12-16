@@ -171,14 +171,24 @@ async def warm_cache(request: Request,
                      body: ChatCompletionRequest,
                      wait: bool = False):
     """Queue the shared prefix of a chat request (its leading system or
-    developer messages, tools and adapter) for idle-time warm-up."""
+    developer messages, tools and adapter) for idle-time warm-up. With
+    ``wait=true`` the response comes when it is done: 200 when the prefix
+    was warmed, 409 when newer prefixes displaced it first, 500 when its
+    warm-up failed."""
     client = request.app.state.engine_client
     prepared = request.app.state.openai_serving_chat.prepare_request(body)
     result = await client.warm_prefix(body.messages,
                                       prepared.tool_config,
                                       prepared.sampling,
                                       wait=wait)
-    return JSONResponse(status_code=200 if wait else 202, content=result)
+    # 409: newer prefixes displaced it before it was warmed; 500: its warm-up failed (last_error says why).
+    status_code = {
+        None: 202,
+        "warmed": 200,
+        "dropped": 409,
+        "failed": 500
+    }[result["outcome"]]
+    return JSONResponse(status_code=status_code, content=result)
 
 
 @router.get("/health/ready")

@@ -548,6 +548,16 @@ def _derive_model_id(model: str) -> str:
     return src
 
 
+def _restores_exact_lengths(llm_config: dict, speculative: bool) -> bool:
+    """Whether the context cache restores a prompt of any length: a base
+    restored from state snapshots (recurrent or convolution layers, as
+    classifyBaseState decides) without speculative decoding, whose boundary
+    publication needs more than a page of prompt (publishMtpBoundary)."""
+    return not speculative and bool(
+        llm_config.get("num_linear_attn_layers")
+        or llm_config.get("num_conv_only_layers"))
+
+
 def _read_bundle_llm_config(bundle_dir: str) -> dict:
     """Read the text engine config (the base engine's for a speculative
     bundle) from a complete model bundle."""
@@ -1552,6 +1562,8 @@ class LLM:
         self._engine_dir = self._layout.engine_dir
         llm_config = _read_bundle_llm_config(self._engine_dir)
         self._hybrid_base = bool(llm_config.get("num_linear_attn_layers"))
+        self._snapshot_base = _restores_exact_lengths(
+            llm_config, self._layout.engine_type == EngineType.SPEC_DECODE)
         builder_config = llm_config.get("builder_config", {})
         self._max_input_len = _engine_config_value(builder_config,
                                                    "max_input_len",
@@ -2832,6 +2844,32 @@ class LLM:
     def context_cache_enabled(self) -> bool:
         """Whether this runtime reuses matching text prefixes."""
         return self._context_cache_config.enabled
+
+    @property
+    def reuses_prompt_endpoints(self) -> bool:
+        """Whether context reuse restores a prompt at its exact length
+        (state snapshots of a recurrent or convolution base without
+        speculative decoding), so a
+        prefix shorter than one page can be reused."""
+        return bool(getattr(self, "_snapshot_base", False))
+
+    @property
+    def supports_exact_chunks(self) -> bool:
+        """Whether a prefix computed over several requests can keep the cache
+        pages of one request (``exact_chunk_prefix_tokens`` on the native
+        request): the blocking runtime over an FP8 KV cache."""
+        runtime = getattr(self, "_runtime", None)
+        return (getattr(self, "_engine", None) is None
+                and hasattr(runtime, "supports_exact_chunks")
+                and bool(runtime.supports_exact_chunks()))
+
+    def release_exact_chunk_history(self) -> None:
+        """Free this runtime's FP16 history of an exact chunked prefix."""
+        if not self.supports_exact_chunks:
+            return
+        with self._infer_guard():
+            self._ensure_open()
+            self._runtime.release_exact_chunk_history()
 
     @property
     def publishes_prefill_state_only(self) -> bool:

@@ -53,6 +53,8 @@ struct ContextCacheMetrics
     //! PublishStatus::kPublished: a new record or an existing record's draft-state upgrade.
     uint64_t committedPublications{};
     uint64_t existingPublications{};
+    //! Publications whose new record the record limit discarded at once (no record slots, or every slot pinned).
+    uint64_t discardedPublications{};
     //! Successful publication resolutions, including both new and already-existing endpoints.
     uint64_t publishedEndpoints{};
     uint64_t hybridRestores{};
