@@ -242,3 +242,47 @@ TEST(ContextCacheEvictionPlannerTests, TreePlanExcludesPagesInExcludeList)
     // Only C is evictable, need 2 — infeasible.
     EXPECT_FALSE(plan.feasible);
 }
+
+TEST(ContextCacheEvictionPlannerTests, UnpinnedHitIsEvictedBeforeAPinnedRecord)
+{
+    // Given a full pool with a pinned record and an unpinned record that the current request hits, one draft page each
+    ResourcePools pools(ResourceDemand{2, 2, 0, 0});
+    auto resources = allocateResources(pools, ResourceDemand{2, 2, 0, 0});
+    BlockTree tree;
+    CacheRecordStore records(2);
+    tree.insertPath({kHASH_A}, {resources[0].index});
+    tree.insertPath({kHASH_B}, {resources[1].index});
+    for (auto const& r : resources)
+    {
+        pools.addCacheRef(r);
+        if (r.type == ResourceType::kBaseKvPage)
+        {
+            tree.addCacheRef(r.index);
+        }
+    }
+    releaseActiveRefs(pools, resources);
+
+    CacheRecord pinned;
+    pinned.basePagePath = {resources[0].index};
+    pinned.specState = SpecPagedStateRecord{{resources[2].index}};
+    pinned.logicalBlockHashes = {kHASH_A};
+    pinned.key = CacheRecordKey{kHASH_A, 1};
+    auto const pinnedId = records.insert(std::move(pinned)).id;
+    records.setPinned(pinnedId, true);
+
+    CacheRecord hit;
+    hit.basePagePath = {resources[1].index};
+    hit.specState = SpecPagedStateRecord{{resources[3].index}};
+    hit.logicalBlockHashes = {kHASH_B};
+    hit.key = CacheRecordKey{kHASH_B, 1};
+    auto const hitId = records.insert(std::move(hit)).id;
+
+    // When a draft page is needed and the hit is the MRU override
+    TreeEvictionPlan const plan
+        = EvictionPlanner::planWithTree(ResourceDemand{0, 1, 0, 0}, pools, tree, records, {}, hitId);
+
+    // Then the unpinned hit is the victim and the pinned record stays
+    EXPECT_TRUE(plan.feasible);
+    ASSERT_EQ(plan.recordVictims.size(), 1U);
+    EXPECT_EQ(plan.recordVictims[0], hitId);
+}

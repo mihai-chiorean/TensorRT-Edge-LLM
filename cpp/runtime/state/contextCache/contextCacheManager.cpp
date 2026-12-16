@@ -1211,9 +1211,9 @@ PublishResult ContextCacheManager::commitPreparedPublication(PreparedPublication
     }
 
     // A pinned victim means every retained record is pinned; a new record that will not be pinned goes first.
+    bool const willPin = publication.pinRequested && canPin(record);
     if (mRecords.maxRecords() == 0
-        || (publication.recordLimitVictim.has_value() && mRecords.isPinned(*publication.recordLimitVictim)
-            && !publication.pinRequested))
+        || (publication.recordLimitVictim.has_value() && mRecords.isPinned(*publication.recordLimitVictim) && !willPin))
     {
         evictRecord(inserted.id);
     }
@@ -1524,9 +1524,15 @@ PublishResult ContextCacheManager::publishHybridMtp(CacheRequestLease& lease, Hy
 }
 void ContextCacheManager::setPinnedBasePageLimit(int32_t pages)
 {
+    setPinnedBasePageLimit(pages, pages > 0);
+}
+
+void ContextCacheManager::setPinnedBasePageLimit(int32_t pages, bool enabled)
+{
     ELLM_CHECK(pages >= 0, "Context cache pinned page limit must be non-negative");
     mPinnedBasePageLimit = pages;
-    if (pages == 0)
+    mPinningEnabled = enabled;
+    if (!enabled)
     {
         for (RecordId const id : mRecords.pinnedLruToMru())
         {
@@ -1541,10 +1547,14 @@ int32_t ContextCacheManager::pinnedBasePageLimit() const noexcept
     return mPinnedBasePageLimit;
 }
 
+bool ContextCacheManager::canPin(CacheRecord const& record) const noexcept
+{
+    return mPinningEnabled && static_cast<int32_t>(record.basePagePath.size()) <= mPinnedBasePageLimit;
+}
+
 bool ContextCacheManager::pinRecord(RecordId id)
 {
-    if (mPinnedBasePageLimit == 0 || !mRecords.contains(id)
-        || static_cast<int32_t>(mRecords.get(id).basePagePath.size()) > mPinnedBasePageLimit)
+    if (!mRecords.contains(id) || !canPin(mRecords.get(id)))
     {
         return false;
     }

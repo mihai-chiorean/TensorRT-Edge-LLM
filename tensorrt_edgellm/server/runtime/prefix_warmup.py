@@ -25,6 +25,7 @@ time, and only while no client request is running or waiting.
 
 import asyncio
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -43,6 +44,24 @@ _STATE_VERSION = 1
 _PROBES = ("a", "b")
 _MAX_CANDIDATES = 64
 _IDLE_POLL_SECONDS = 0.05
+#: Restarts of one prefix's warm-up after the cache lost pages between its requests.
+_MAX_RESTARTS = 3
+
+#: Outcomes ``PrefixWarmup.wait_warmed`` reports.
+WARMED = "warmed"
+FAILED = "failed"
+DROPPED = "dropped"
+
+
+@dataclass(frozen=True)
+class ExactChunk:
+    """Native exact chunked prefill of one warm-up request
+    (``exact_chunk_prefix_tokens`` and friends on the native request)."""
+
+    prefix_tokens: int
+    prefix_id: int
+    #: The prefix's last request, after which its FP16 history is freed.
+    release: bool
 
 
 @dataclass(frozen=True)
@@ -95,7 +114,11 @@ def prefix_template(messages: Sequence[Dict[str, Any]], tool_config: Any,
             break
         if not _text_content(message.get("content")):
             return None
-        lead.append({"role": message["role"], "content": message["content"]})
+        entry = {"role": message["role"], "content": message["content"]}
+        # The chat template sees a message's name.
+        if message.get("name") is not None:
+            entry["name"] = message["name"]
+        lead.append(entry)
     tools = list(tool_config.tools) if tool_config.tools else None
     if not lead and not tools:
         return None
@@ -149,15 +172,19 @@ def common_prefix(first: Sequence[int], second: Sequence[int]) -> List[int]:
     return list(first[:length])
 
 
-def chunk_ends(token_count: int, chunk_pages: int) -> List[int]:
+def chunk_ends(token_count: int,
+               chunk_pages: int,
+               partial: bool = False) -> List[int]:
     """Prompt lengths of the warm-up requests for a prefix.
 
     Every request but the last ends on a page boundary; the last sends the
     whole prefix, so every full page is published by the time it finishes.
+    A prefix shorter than a page is warmed only when ``partial``: the cache
+    restores a prompt at its exact length (hybrid and recurrent models).
     """
     pages = token_count // PAGE_TOKENS
     if pages == 0:
-        return []
+        return [token_count] if partial and token_count > 0 else []
     if chunk_pages <= 0:
         return [token_count]
     ends = list(
@@ -165,6 +192,21 @@ def chunk_ends(token_count: int, chunk_pages: int) -> List[int]:
               chunk_pages * PAGE_TOKENS))
     ends.append(token_count)
     return ends
+
+
+class _Dropped(Exception):
+    """The prefix left the warm-up list while its requests were running."""
+
+
+class CacheReclaimed(Exception):
+    """Raised by ``run_chunk`` instead of running a request when the context
+    cache reclaimed pages since the counter it was given."""
+
+
+class CachePublicationLost(Exception):
+    """Raised by ``run_chunk`` after a request that found the previous
+    request's pages gone although nothing was reclaimed in between: the cache
+    does not keep warm-up publications, and chunks cannot be bounded."""
 
 
 @dataclass
@@ -177,6 +219,8 @@ class _Prefix:
     template: Optional[PrefixTemplate] = None
     warmed: bool = False
     failed: bool = False
+    # Restored with ids only and warmed with them; rendered again once a request supplies the template.
+    recheck: bool = False
 
 
 @dataclass
@@ -198,8 +242,23 @@ class PrefixWarmup:
 
     ``ids_for`` maps a template and a synthetic user message to prompt token
     ids; ``run_chunk`` executes one prefill-only request for the given ids and
-    adapter, pinning its published prefix when asked. ``busy`` reports a
-    client request running or waiting. All three run on the event loop.
+    adapter, pinning its published prefix when asked, and computing it as an
+    exact chunk when given one. ``busy`` reports a client request running or
+    waiting. All three run on the event loop.
+
+    ``run_chunk`` returns the context cache's count of evicted records and
+    reclaimed pages after its request, or None when it has none. Given that
+    count from the previous request, it raises CacheReclaimed instead of
+    running when the count changed: earlier requests' pages may be gone, and
+    the prefix starts over so that no request computes more than one chunk.
+    It reads both counts while no client request can run. It raises
+    CachePublicationLost after a request that reused less than the given
+    number of cached tokens, less one page: the previous request's
+    publication was not kept, and the warm-up of that prefix fails. ``release_exact`` frees the
+    history of exact chunks when a prefix's requests stop before its last.
+    ``exact_chunks`` computes the requests of a prefix in several chunks as
+    one prefill would; ``partial_prefixes`` warms prefixes shorter than a
+    page.
     """
 
     def __init__(
@@ -207,16 +266,23 @@ class PrefixWarmup:
         config: PrefixWarmupConfig,
         *,
         ids_for: Callable[[PrefixTemplate, str], Awaitable[List[int]]],
-        run_chunk: Callable[[List[int], str, bool], Awaitable[None]],
+        run_chunk: Callable[..., Awaitable[Optional[int]]],
         busy: Callable[[], bool],
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         deployment: str = "",
+        release_exact: Optional[Callable[[], Awaitable[None]]] = None,
+        exact_chunks: bool = False,
+        partial_prefixes: bool = False,
     ) -> None:
         self._config = config
         self._ids_for = ids_for
         self._run_chunk = run_chunk
         self._busy = busy
+        self._release_exact = release_exact
+        self._exact_chunks = exact_chunks
+        self._partial_prefixes = partial_prefixes
+        self._exact_ids = itertools.count(1)
         self._clock = clock
         self._wall_clock = wall_clock
         self._deployment = deployment
@@ -318,6 +384,10 @@ class PrefixWarmup:
             known.last_used = now
             if known.template is None:
                 known.template = template
+                if known.warmed:
+                    known.warmed = False
+                    known.recheck = True
+                    self._signal()
             self._dirty = True
             return
         candidate = self._candidates.get(key)
@@ -362,7 +432,7 @@ class PrefixWarmup:
         kept = self._ordered()[:self._config.max_prefixes]
         for dropped in set(self._prefixes) - {item.key for item in kept}:
             del self._prefixes[dropped]
-            self._release_waiters(dropped)
+            self._release_waiters(dropped, DROPPED)
         self._dirty = True
         self._signal()
 
@@ -394,13 +464,26 @@ class PrefixWarmup:
         except OSError as exc:
             logger.warning("Prefix warm-up state not saved: %s", exc)
 
-    async def wait_warmed(self, key: str) -> None:
+    async def wait_warmed(self, key: str) -> str:
+        """Wait until the prefix is warmed, fails or is dropped; returns
+        WARMED, FAILED or DROPPED."""
         prefix = self._prefixes.get(key)
-        if prefix is None or prefix.warmed or prefix.failed:
-            return
+        if prefix is None:
+            return DROPPED
+        if prefix.warmed:
+            return WARMED
+        if prefix.failed:
+            return FAILED
         future = asyncio.get_running_loop().create_future()
-        self._waiters.setdefault(key, []).append(future)
-        await future
+        waiters = self._waiters.setdefault(key, [])
+        waiters.append(future)
+        try:
+            return await future
+        finally:
+            if future in waiters:
+                waiters.remove(future)
+            if not waiters and self._waiters.get(key) is waiters:
+                del self._waiters[key]
 
     def _signal(self) -> None:
         if self._wake is not None:
@@ -450,47 +533,55 @@ class PrefixWarmup:
         self._status.state = "pending"
         started = self._clock()
         try:
-            if prefix.token_ids is None:
+            # Rendered again whenever a template is known: it may read the clock (strftime_now), so stored ids go
+            # stale. A prefix restored from the state file has only its ids until a request observes it again.
+            if prefix.template is not None or prefix.token_ids is None:
                 await self._wait_idle()
                 if not self._retained(prefix):
                     return
                 self._status.state = "in_progress"
                 first = await self._ids_for(prefix.template, _PROBES[0])
                 second = await self._ids_for(prefix.template, _PROBES[1])
-                prefix.token_ids = common_prefix(first, second)
-                self._dirty = True
-            ends = chunk_ends(len(prefix.token_ids), self._config.chunk_pages)
-            for index, end in enumerate(ends):
-                self._status.state = "pending"
-                await self._wait_idle()
-                if not self._retained(prefix):
+                token_ids = common_prefix(first, second)
+                recheck, prefix.recheck = prefix.recheck, False
+                if recheck and token_ids == prefix.token_ids:
+                    prefix.warmed = True
                     return
-                self._status.state = "in_progress"
-                chunk_started = self._clock()
-                await self._run_chunk(prefix.token_ids[:end], prefix.lora_name,
-                                      index == len(ends) - 1)
-                self._status.chunks += 1
-                # A client request arriving during warm-up waits for at most one of these.
-                self._status.longest_request_s = max(
-                    self._status.longest_request_s or 0.0,
-                    round(self._clock() - chunk_started, 3))
+                if token_ids != prefix.token_ids:
+                    prefix.token_ids = token_ids
+                    self._dirty = True
+            ends = chunk_ends(len(prefix.token_ids), self._config.chunk_pages,
+                              self._partial_prefixes)
+            exact_id = (next(self._exact_ids)
+                        if self._exact_chunks and len(ends) > 1 else 0)
+            completed = False
+            try:
+                await self._run_chunks(prefix, ends, exact_id)
+                completed = True
+            except _Dropped:
+                return
+            finally:
+                if exact_id and not completed and self._release_exact:
+                    await self._release_exact()
             prefix.warmed = True
             pages = len(prefix.token_ids) // PAGE_TOKENS
-            self._status.tokens_warmed += pages * PAGE_TOKENS
+            tokens = (len(prefix.token_ids)
+                      if self._partial_prefixes else pages * PAGE_TOKENS)
+            self._status.tokens_warmed += tokens
             self._status.last_duration_s = round(self._clock() - started, 3)
             self._status.history = (
                 self._status.history +
                 [{
                     "key": prefix.key[:12],
                     "lora_name": prefix.lora_name,
-                    "tokens": pages * PAGE_TOKENS,
+                    "tokens": tokens,
                     "requests": len(ends),
                     "duration_s": self._status.last_duration_s,
                 }])[-self._config.max_prefixes:]
             logger.info(
                 "Prefix warm-up: %d tokens (%d pages) for adapter %r in %d "
-                "requests, %.2f s", pages * PAGE_TOKENS, pages,
-                prefix.lora_name, len(ends), self._status.last_duration_s)
+                "requests, %.2f s", tokens, pages, prefix.lora_name, len(ends),
+                self._status.last_duration_s)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # A failed warm-up never takes the server down.
@@ -499,13 +590,60 @@ class PrefixWarmup:
             logger.warning("Prefix warm-up failed: %s", exc)
         finally:
             self._warming = False
-            self._release_waiters(prefix.key)
+            # A newer instance of the key (dropped, then queued again) keeps its own waiters.
+            if self._prefixes.get(prefix.key) in (None, prefix):
+                self._release_waiters(
+                    prefix.key, WARMED
+                    if prefix.warmed else FAILED if prefix.failed else DROPPED)
             self._refresh_status()
 
-    def _release_waiters(self, key: str) -> None:
+    async def _run_chunks(self, prefix: _Prefix, ends: List[int],
+                          exact_id: int) -> None:
+        """Send the prefix's requests; raises _Dropped when the prefix
+        leaves the list meanwhile."""
+        restarts = 0
+        reclaims: Optional[int] = None
+        index = 0
+        while index < len(ends):
+            self._status.state = "pending"
+            await self._wait_idle()
+            if not self._retained(prefix):
+                raise _Dropped()
+            self._status.state = "in_progress"
+            last = index == len(ends) - 1
+            exact = (ExactChunk(len(prefix.token_ids), exact_id, last)
+                     if exact_id else None)
+            chunk_started = self._clock()
+            try:
+                reclaims = await self._run_chunk(
+                    prefix.token_ids[:ends[index]], prefix.lora_name, last,
+                    exact, reclaims if index > 0 else None,
+                    ends[index - 1] if index > 0 else 0)
+            except CachePublicationLost:
+                raise RuntimeError(
+                    "the context cache did not keep the previous warm-up "
+                    "request's pages (record limit full of pinned records?)"
+                ) from None
+            except CacheReclaimed:
+                restarts += 1
+                if restarts > _MAX_RESTARTS:
+                    raise RuntimeError(
+                        "the context cache kept evicting pages while the "
+                        "prefix was warmed") from None
+                index = 0
+                reclaims = None
+                continue
+            self._status.chunks += 1
+            # A client request arriving during warm-up waits for at most one of these.
+            self._status.longest_request_s = max(
+                self._status.longest_request_s or 0.0,
+                round(self._clock() - chunk_started, 3))
+            index += 1
+
+    def _release_waiters(self, key: str, outcome: str) -> None:
         for waiter in self._waiters.pop(key, []):
             if not waiter.done():
-                waiter.set_result(None)
+                waiter.set_result(outcome)
 
     def _refresh_status(self) -> None:
         status = self._status
@@ -534,5 +672,6 @@ class PrefixWarmup:
             "last_duration_s": status.last_duration_s,
             "last_error": status.last_error,
             "candidates": status.candidates,
+            "exact_chunks": self._exact_chunks,
             "recent": list(status.history),
         }

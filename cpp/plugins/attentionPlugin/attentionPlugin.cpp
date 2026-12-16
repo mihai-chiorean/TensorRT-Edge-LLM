@@ -30,6 +30,7 @@
 #include "kernels/decodeAttentionKernels/decoderXQARunner.h"
 #include "kernels/kvCacheUtilKernels/kvCacheUtilsKernels.h"
 #include "kernels/posEncoding/applyRopeWriteKV.h"
+#include "plugins/utils/exactChunkPrefill.h"
 #include "plugins/utils/pluginUtils.h"
 #include "plugins/utils/raggedPluginMetadata.h"
 
@@ -78,6 +79,20 @@ constexpr int32_t kROPE_MIN_PDL_SM_VERSION{90};
 static inline DataType selectKvCacheDataType(bool enableFp8KVCache)
 {
     return enableFp8KVCache ? DataType::kFP8 : DataType::kHALF;
+}
+
+void copyKVRows(void* dst, void const* src, int64_t rows, int64_t rowElems, cudaStream_t stream)
+{
+    CUDA_CHECK(cudaMemcpyAsync(
+        dst, src, static_cast<size_t>(rows * rowElems) * sizeof(half), cudaMemcpyDeviceToDevice, stream));
+}
+
+//! Whether context FMHA may pick the small D64 kernel, which CuteDslFMHAV2Runner uses up to 512 query rows: for a
+//! chunk of an exact chunked prefix, only when one prefill of the whole prefix would.
+bool allowSmallD64() noexcept
+{
+    int64_t const prefixRows = ExactChunkPrefill::instance().rowsHint();
+    return prefixRows == 0 || prefixRows <= 512;
 }
 
 bool requestRopePdl()
@@ -2317,7 +2332,7 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
             && (mContextFMHABackend == ContextFMHABackend::kCUTE_DSL_FMHA_V2 || useSharedFp8FMHAV2)
             && (!usePaddingContextMask || mCanImplementPaddingFMHA))
         {
-            bool const useSmallD64 = executionMode == AttentionExecutionMode::kNORMAL_PREFILL;
+            bool const useSmallD64 = executionMode == AttentionExecutionMode::kNORMAL_PREFILL && allowSmallD64();
             bool const boundedSwaDense = useDenseSwaCurrentKV || useSwaChunkAssembly;
             bool const useNativePagedFMHA = !boundedSwaDense && !usePaddingContextMask && !mEnableFp8KVCache;
             int32_t const boundedKVSeqLen = executionMode == AttentionExecutionMode::kCHUNKED_PREFILL
@@ -2442,9 +2457,31 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                     vInputTensor
                         = rt::Tensor(workspace + halfSize, {runtimeBatchSize, kvSeqLen, mNumKVHeads, mHeadSize},
                             rt::DeviceType::kGPU, trt_edgellm::DataType::kHALF);
-                    kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor, currentKInputTensor,
-                        currentVInputTensor, contextLengthTensor, kvCacheStartIdxTensor, kInputTensor, vInputTensor,
-                        mSlidingWindowSize, kScale, vScale, stream);
+                    auto& exact = ExactChunkPrefill::instance();
+                    int64_t const rowElems = static_cast<int64_t>(mNumKVHeads) * mHeadSize;
+                    ExactChunkPrefill::History const* const history = mEnableFp8KVCache && runtimeBatchSize == 1
+                        ? exact.history(kvCacheTensor.rawPointer(), rowElems, false, stream)
+                        : nullptr;
+                    if (exact.covers(history, runtimeSeqLen, "shared sliding-window"))
+                    {
+                        // Window rows of the donor's history, then this chunk's rows: the K/V one prefill sees.
+                        int64_t const start = exact.start();
+                        int64_t const old = std::min<int64_t>(start, mSlidingWindowSize);
+                        half* const kOut = kInputTensor.dataPointer<half>();
+                        half* const vOut = vInputTensor.dataPointer<half>();
+                        copyKVRows(kOut, history->k + (start - old) * rowElems, old, rowElems, stream);
+                        copyKVRows(vOut, history->v + (start - old) * rowElems, old, rowElems, stream);
+                        copyKVRows(
+                            kOut + old * rowElems, currentKInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                        copyKVRows(
+                            vOut + old * rowElems, currentVInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                    }
+                    else
+                    {
+                        kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor,
+                            currentKInputTensor, currentVInputTensor, contextLengthTensor, kvCacheStartIdxTensor,
+                            kInputTensor, vInputTensor, mSlidingWindowSize, kScale, vScale, stream);
+                    }
                     kData = kInputTensor.dataPointer<half>();
                     vData = vInputTensor.dataPointer<half>();
                 }
@@ -2580,9 +2617,29 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
             rt::Tensor vWorkspaceTensor(workspace + halfSize,
                 {runtimeBatchSize, workspaceSeqLen, mNumKVHeads, mHeadSize}, rt::DeviceType::kGPU,
                 trt_edgellm::DataType::kHALF);
-            kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor, kInputTensor, vInputTensor,
-                contextLengthTensor, kvCacheStartIdxTensor, kWorkspaceTensor, vWorkspaceTensor, mSlidingWindowSize,
-                kScale, vScale, stream);
+            auto& exact = ExactChunkPrefill::instance();
+            int64_t const rowElems = static_cast<int64_t>(mNumKVHeads) * mHeadSize;
+            ExactChunkPrefill::History* const history = mEnableFp8KVCache && runtimeBatchSize == 1
+                ? exact.history(kvCacheTensor.rawPointer(), rowElems, true, stream)
+                : nullptr;
+            if (exact.covers(history, runtimeSeqLen, "sliding-window"))
+            {
+                int64_t const start = exact.start();
+                int64_t const old = std::min<int64_t>(start, mSlidingWindowSize);
+                copyKVRows(history->k + start * rowElems, kInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                copyKVRows(history->v + start * rowElems, vInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                history->filledRows = start + runtimeSeqLen;
+                copyKVRows(kWorkspaceTensor.rawPointer(), history->k + (start - old) * rowElems, old + runtimeSeqLen,
+                    rowElems, stream);
+                copyKVRows(vWorkspaceTensor.rawPointer(), history->v + (start - old) * rowElems, old + runtimeSeqLen,
+                    rowElems, stream);
+            }
+            else
+            {
+                kernel::assemblePagedSWAChunkedPrefillFMHAKV(kvCacheTensor, kvPageTableTensor, kInputTensor,
+                    vInputTensor, contextLengthTensor, kvCacheStartIdxTensor, kWorkspaceTensor, vWorkspaceTensor,
+                    mSlidingWindowSize, kScale, vScale, stream);
+            }
 
             CuteDslFMHAV2Runner runner(
                 mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen, workspaceSeqLen, false);
@@ -2722,6 +2779,34 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                         rt::OptionalInputTensor{cuQSeqLensTensor}, true /* writeKVCache */, enableRopePdl,
                         true /* tokenAlignedRope */);
 
+                    auto& exact = ExactChunkPrefill::instance();
+                    int64_t const rowElems = static_cast<int64_t>(mNumKVHeads) * mHeadSize;
+                    ExactChunkPrefill::History* const history = mEnableFp8KVCache && runtimeBatchSize == 1
+                            && !usePaddingContextMask && executionMode == AttentionExecutionMode::kCHUNKED_PREFILL
+                        ? exact.history(kvCacheTensor.rawPointer(), rowElems, true, stream)
+                        : nullptr;
+                    if (exact.covers(history, runtimeSeqLen, "full-attention"))
+                    {
+                        // The pool above holds the FP8 rows; the history gets the same rows in FP16.
+                        int64_t const start = exact.start();
+                        kernel::launchApplyRopeFromPackedToSplit(ropeCosSinTensor,
+                            rt::OptionalInputTensor{kvCacheEndIdxsTensor}, rt::OptionalInputTensor{}, packedQKVTensor,
+                            qInputTensor, kvCacheTensor, kScale, vScale, stream, pageTable, maxPagesPerSeq,
+                            history->k + start * rowElems, history->v + start * rowElems, nullptr /* fp8QOut */,
+                            1.0f /* qScale */, qNormGammaDevicePtr, kNormGammaDevicePtr, rmsNormEpsVal, qkNormPostRope,
+                            rt::OptionalInputTensor{cuQSeqLensTensor}, false /* writeKVCache */, enableRopePdl,
+                            true /* tokenAlignedRope */);
+                        history->filledRows = start + runtimeSeqLen;
+                        CuteDslFMHAV2Runner runner(mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen,
+                            static_cast<int32_t>(history->capacityRows), allowSmallD64());
+                        if (!runner.run(qInputTensor.dataPointer<half>(), history->k, history->v,
+                                attentionOutputTensor.dataPointer<half>(),
+                                paddedCuKVSeqLensTensor.dataPointer<int32_t>(), stream, mAttentionScale, slidingWindow))
+                        {
+                            return -1;
+                        }
+                        return 0;
+                    }
                     int32_t const splitSeqLen = splitLenForFallback();
                     auto [kSplit, vSplit] = splitPagedKV(kvCacheTensor, pageTable,
                         kvCacheEndIdxsTensor.dataPointer<int32_t>(), maxPagesPerSeq, alignedWorkspacePtr,
@@ -2757,8 +2842,20 @@ int32_t AttentionPlugin::enqueueImpl(PluginTensorDesc const* inputDesc, PluginTe
                         rmsNormEpsVal, qkNormPostRope, rt::OptionalInputTensor{cuQSeqLensTensor},
                         true /* writeKVCache */, enableRopePdl, true /* tokenAlignedRope */);
 
-                    CuteDslFMHAV2Runner runner(
-                        mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen, runtimeSeqLen, true);
+                    // The first chunk of an exact chunked prefix: later chunks attend over these FP16 rows.
+                    int64_t const rowElems = static_cast<int64_t>(mNumKVHeads) * mHeadSize;
+                    if (ExactChunkPrefill::History* const history = mEnableFp8KVCache && runtimeBatchSize == 1
+                            ? ExactChunkPrefill::instance().history(kvCacheTensor.rawPointer(), rowElems, true, stream)
+                            : nullptr;
+                        history != nullptr && runtimeSeqLen <= history->capacityRows)
+                    {
+                        copyKVRows(history->k, kInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                        copyKVRows(history->v, vInputTensor.rawPointer(), runtimeSeqLen, rowElems, stream);
+                        history->filledRows = runtimeSeqLen;
+                    }
+
+                    CuteDslFMHAV2Runner runner(mNumQHeads, mNumKVHeads, mHeadSize, runtimeBatchSize, runtimeSeqLen,
+                        runtimeSeqLen, allowSmallD64());
                     if (!runner.run(qInputTensor.dataPointer<half>(), kInputTensor.dataPointer<half>(),
                             vInputTensor.dataPointer<half>(), attentionOutputTensor.dataPointer<half>(),
                             paddedCuKVSeqLensTensor.dataPointer<int32_t>(), stream, mAttentionScale, slidingWindow))

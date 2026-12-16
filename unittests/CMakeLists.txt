@@ -326,6 +326,7 @@ edgellm_add_unit_test(
   cpp/plugins/nvfp4A16BlackwellMoePlugin
   cpp/plugins/allReducePlugin
   cpp/plugins/compactExecution
+  cpp/plugins/exactChunkPrefill
   cpp/plugins/lowRankCandidateHeadPlugin
   cpp/plugins/mamba
   cpp/plugins/q8_0LinearPlugin

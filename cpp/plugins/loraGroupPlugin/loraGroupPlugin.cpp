@@ -16,6 +16,7 @@
  */
 
 #include "loraGroupPlugin.h"
+#include "plugins/utils/exactChunkPrefill.h"
 
 #include "common/logger.h"
 #include "kernels/loraKernels/loraDeltaKernels.h"
@@ -284,7 +285,9 @@ int32_t LoraGroupPlugin::enqueue(PluginTensorDesc const* inputDesc, PluginTensor
         t.r = r;
         t.N = N;
     }
+    kernels::loraPrefillSplitRows() = ExactChunkPrefill::instance().rowsHint();
     int32_t const status = kernels::launchLoraGroup(inputs[n], M, K, active, nbActive, workspace, mState, stream);
+    kernels::loraPrefillSplitRows() = 0;
     if (status != 0)
     {
         LOG_ERROR("LoraGroupPlugin %s: launch failed (M=%lld K=%d active=%d): %s", mLayerName.c_str(),

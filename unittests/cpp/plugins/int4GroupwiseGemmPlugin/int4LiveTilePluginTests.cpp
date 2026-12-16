@@ -25,9 +25,11 @@
 
 #ifdef CUTE_DSL_INT4_FP16_GEMM_ENABLED
 
+#include "common/dynamicLibrary.h"
 #include "kernels/weightsTransform/int4/groupwiseGemm/v2/int4CuteDslRepack.h"
 #include "platformCompat.h"
 #include "plugins/int4GroupwiseGemmPluginV2/int4LiveTilePolicy.h"
+#include "plugins/utils/exactChunkPrefill.h"
 #include "testPluginLoader.h"
 
 #include <NvInfer.h>
@@ -492,6 +494,129 @@ TEST(Int4LiveTilePluginTest, OutputWidthNotAMultipleOf8KeepsTheGemvAndRefusesThe
     EXPECT_NE(enqueueRows(gemmM), 0);
     EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+//! The live-tile tile the device table gives shape (n, k, groupSize) at @p m rows, or nullptr.
+Int4LiveTileRow const* liveTileRowAt(Int4LiveTileTable table, int32_t n, int32_t k, int32_t groupSize, int32_t m)
+{
+    for (size_t i = 0; i < table.count; ++i)
+    {
+        Int4LiveTileRow const& row = table.rows[i];
+        if (row.n == n && row.k == k && row.groupSize == groupSize
+            && (row.maxM == kInt4LiveTileOpenEnded || m <= row.maxM))
+        {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+// Given a measured shape whose live tile splits K at 128 rows but not at 2048,
+// When rows 512..639 are enqueued alone while an exact chunk of a 2048-row prefix is armed (edgellmExactChunkPrefill),
+// Then they are bit-identical to the same rows of the 2048-row enqueue: the chunk runs the whole prefix's variant.
+TEST(Int4LiveTilePluginTest, ExactChunkRunsTheWholePrefixVariantBitForBit)
+{
+    constexpr int32_t kFullRows{2048};
+    constexpr int32_t kChunkStart{512};
+    constexpr int32_t kChunkRows{128};
+    void* const library = test::loadPluginLibrary();
+    ASSERT_NE(library, nullptr);
+    using ExactChunkFn = int64_t (*)(int32_t, uint64_t, uint64_t, int64_t, int32_t);
+    auto const exactChunk
+        = reinterpret_cast<ExactChunkFn>(getDynamicLibrarySymbol(library, "edgellmExactChunkPrefill"));
+    ASSERT_NE(exactChunk, nullptr);
+    Int4LiveTileTable const table = int4LiveTileTable(testDevice());
+    Int4LiveTileRow const* shape = nullptr;
+    for (size_t i = 0; i < table.count && shape == nullptr; ++i)
+    {
+        Int4LiveTileRow const& row = table.rows[i];
+        Int4LiveTileRow const* const chunkTile = liveTileRowAt(table, row.n, row.k, row.groupSize, kChunkRows);
+        Int4LiveTileRow const* const fullTile = liveTileRowAt(table, row.n, row.k, row.groupSize, kFullRows);
+        if ((row.groupSize != 32 || kHasGroup32) && chunkTile != nullptr && fullTile != nullptr
+            && chunkTile->tile.splitK > 1 && fullTile->tile.splitK == 1)
+        {
+            shape = &row;
+        }
+    }
+    if (shape == nullptr)
+    {
+        GTEST_SKIP() << "No live-tile shape of this device splits K at " << kChunkRows << " rows only";
+    }
+    int32_t const n = shape->n;
+    int32_t const k = shape->k;
+    int32_t const groupSize = shape->groupSize;
+    SCOPED_TRACE(testing::Message() << "N=" << n << " K=" << k << " group=" << groupSize);
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    std::mt19937 rng(11);
+    std::uniform_real_distribution<float> activationDist(-1.f, 1.f);
+    std::uniform_real_distribution<float> scaleDist(0.01f, 0.2f);
+    int32_t const scaleRows = k / groupSize;
+    std::vector<__half> hA(static_cast<size_t>(kFullRows) * k);
+    std::vector<uint8_t> hPacked(static_cast<size_t>(n / 2) * k);
+    std::vector<__half> hScales(static_cast<size_t>(scaleRows) * n);
+    for (auto& v : hA)
+    {
+        v = __float2half(activationDist(rng));
+    }
+    for (size_t i = 0; i < hPacked.size(); i += sizeof(uint32_t))
+    {
+        uint32_t const word = rng();
+        std::memcpy(&hPacked[i], &word, std::min(sizeof(word), hPacked.size() - i));
+    }
+    for (auto& v : hScales)
+    {
+        v = __float2half(scaleDist(rng));
+    }
+    int32_t const fragmentRows = kernel::int4CuteDslFragmentRows(n, k);
+    DeviceBuffer<__half> dA(hA.size()), dScales(hScales.size()), dFull(static_cast<size_t>(kFullRows) * n),
+        dChunk(static_cast<size_t>(kChunkRows) * n);
+    DeviceBuffer<uint8_t> dPacked(hPacked.size());
+    DeviceBuffer<int8_t> dFragments(static_cast<size_t>(fragmentRows) * 512);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dA.ptr, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice, stream), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dScales.ptr, hScales.data(), hScales.size() * sizeof(__half), cudaMemcpyHostToDevice, stream),
+        cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpyAsync(dPacked.ptr, hPacked.data(), hPacked.size(), cudaMemcpyHostToDevice, stream), cudaSuccess);
+    ASSERT_EQ(kernel::launchModelOptInt4CuteDslRepack(dPacked.ptr, dFragments.ptr, n, k, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    int64_t const lockBytes = static_cast<int64_t>(divUp(kFullRows, 16)) * divUp(n, 128) * sizeof(int32_t);
+    auto plugin = createPlugin(n, k, groupSize, lockBytes);
+    ASSERT_NE(plugin, nullptr);
+    auto* runtime = static_cast<IPluginV3OneRuntime*>(plugin->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+    ASSERT_EQ(runtime->setTactic(kInt4LiveTileTactic), 0);
+    std::unique_ptr<IPluginV3> attached(runtime->attachToContext(nullptr));
+    ASSERT_NE(attached, nullptr);
+    auto* rt = static_cast<IPluginV3OneRuntime*>(attached->getCapabilityInterface(PluginCapabilityType::kRUNTIME));
+    auto enqueue = [&](int32_t m, __half const* a, __half* c) {
+        std::array<PluginTensorDesc, 3> const in{desc2d(m, k, DataType::kHALF),
+            desc2d(fragmentRows, 512, DataType::kINT8), desc2d(scaleRows, n, DataType::kHALF)};
+        PluginTensorDesc const out = desc2d(m, n, DataType::kHALF);
+        std::array<void const*, 3> const inputs{a, dFragments.ptr, dScales.ptr};
+        std::array<void*, 1> const outputs{c};
+        EXPECT_EQ(rt->onShapeChange(in.data(), 3, &out, 1), 0);
+        EXPECT_EQ(rt->enqueue(in.data(), &out, inputs.data(), outputs.data(), nullptr, stream), 0);
+    };
+    enqueue(kFullRows, dA.ptr, dFull.ptr);
+    ASSERT_EQ(exactChunk(kEdgellmExactChunkBegin, 1, 77, kFullRows, kChunkStart), 0);
+    enqueue(kChunkRows, dA.ptr + static_cast<size_t>(kChunkStart) * k, dChunk.ptr);
+    exactChunk(kEdgellmExactChunkRelease, 1, 0, 0, 0);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    size_t const count = static_cast<size_t>(kChunkRows) * n;
+    std::vector<uint16_t> want(count), got(count);
+    ASSERT_EQ(cudaMemcpy(want.data(), dFull.ptr + static_cast<size_t>(kChunkStart) * n, count * sizeof(__half),
+                  cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(got.data(), dChunk.ptr, count * sizeof(__half), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(std::count_if(
+                  want.begin(), want.end(), [&, i = size_t{0}](uint16_t value) mutable { return value != got[i++]; }),
+        0);
     EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 

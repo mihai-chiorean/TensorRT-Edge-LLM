@@ -36,12 +36,14 @@
 #include "common/trtUtils.h"
 #include "multimodal/qwen3_omni/talkerRunner.h"
 #include "multimodal/qwen3_omni/talkerRunnerKeys.h"
+#include "plugins/utils/exactChunkPrefill.h"
 #include "profiling/metrics.h"
 #include "runtime/audioLoader.h"
 #include "runtime/audioUtils.h"
 #include "runtime/decoding/guidedDecoder.h"
 #include "runtime/imageUtils.h"
 #include "runtime/llmInferenceRuntime.h"
+#include "runtime/llmRankRuntime.h"
 #include "runtime/llmRunner.h"
 #include "runtime/llmRuntimeUtils.h"
 #include "runtime/melSpectrogram.h"
@@ -473,6 +475,16 @@ public:
     std::optional<ContextCacheMetrics> getContextCacheMetrics() const
     {
         return mRuntime->getContextCacheMetrics();
+    }
+
+    bool releaseExactChunkHistory()
+    {
+        return mRuntime->releaseExactChunkHistory();
+    }
+
+    bool supportsExactChunks() const
+    {
+        return mRuntime->supportsExactChunks();
     }
 
     //! Graph counters as plain Python values; called without the inference lock (the counters are atomics).
@@ -1079,6 +1091,14 @@ NB_MODULE(_edgellm_runtime, m)
     m.def("set_profiling_enabled", &setProfilingEnabled, py::arg("enabled"),
         "Enable or disable aggregate counters and GPU stage timing on this thread");
     m.def("get_profiling_enabled", &getProfilingEnabled, "Check if aggregate profiling is enabled on this thread");
+    m.def(
+        "exact_chunk_stats",
+        []() {
+            return py::make_tuple(rt::exactChunkPrefillCall(kEdgellmExactChunkBytes),
+                rt::exactChunkPrefillCall(kEdgellmExactChunkFallbacks));
+        },
+        "(bytes of FP16 history held, layer launches that read the KV cache instead) of exact chunked prefill; "
+        "(-1, -1) when the loaded plugin library has none.");
 
     // ========================================================================
     // Metrics
@@ -1123,6 +1143,7 @@ NB_MODULE(_edgellm_runtime, m)
         .def_ro("publication_attempts", &ContextCacheMetrics::publicationAttempts)
         .def_ro("committed_publications", &ContextCacheMetrics::committedPublications)
         .def_ro("existing_publications", &ContextCacheMetrics::existingPublications)
+        .def_ro("discarded_publications", &ContextCacheMetrics::discardedPublications)
         .def_ro("published_endpoints", &ContextCacheMetrics::publishedEndpoints)
         .def_ro("hybrid_restores", &ContextCacheMetrics::hybridRestores)
         .def_ro("hybrid_snapshot_pressure_skips", &ContextCacheMetrics::hybridSnapshotPressureSkips)
@@ -1509,6 +1530,9 @@ NB_MODULE(_edgellm_runtime, m)
         .def_rw("context_cache_lookup_policy", &LLMGenerationRequest::contextCacheLookupPolicy)
         .def_rw("context_cache_commit_policy", &LLMGenerationRequest::contextCacheCommitPolicy)
         .def_rw("context_cache_pin_prefix", &LLMGenerationRequest::contextCachePinPrefix)
+        .def_rw("exact_chunk_prefix_tokens", &LLMGenerationRequest::exactChunkPrefixTokens)
+        .def_rw("exact_chunk_prefix_id", &LLMGenerationRequest::exactChunkPrefixId)
+        .def_rw("exact_chunk_release", &LLMGenerationRequest::exactChunkRelease)
         .def_rw("context_cache_replay_tail_length", &LLMGenerationRequest::contextCacheReplayTailLength)
         .def_rw("priority", &LLMGenerationRequest::priority,
             "Scheduling priority; lower is served first. Honoured by a RequestEngine with "
@@ -1573,6 +1597,14 @@ NB_MODULE(_edgellm_runtime, m)
             py::rv_policy::reference_internal) // deprecated alias
         .def("get_multimodal_metrics", &PyLLMRuntime::getMultimodalMetrics)
         .def("get_context_cache_metrics", &PyLLMRuntime::getContextCacheMetrics)
+        .def("supports_exact_chunks", &PyLLMRuntime::supportsExactChunks,
+            "Whether exact_chunk_prefix_tokens takes effect: an FP8 KV cache and a plugin library with exact chunked "
+            "prefill")
+        .def("release_exact_chunk_history", &PyLLMRuntime::releaseExactChunkHistory,
+            py::call_guard<py::gil_scoped_release>(),
+            "Free the FP16 history of this runtime's exact chunked prefix "
+            "(LLMGenerationRequest.exact_chunk_prefix_tokens); False when the plugin library has none. Must not "
+            "overlap a request.")
         .def("get_cuda_graph_stats", &PyLLMRuntime::getCudaGraphStats,
             "Per-profile CUDA graph launch/enqueue counters of the base and draft engines");
 

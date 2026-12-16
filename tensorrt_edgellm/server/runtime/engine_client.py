@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import (Any, AsyncGenerator, Callable, Dict, List, Optional,
-                    Sequence, Union)
+                    Sequence, Tuple, Union)
 
 import anyio
 
@@ -37,7 +37,8 @@ from ..media.video_sampling import VisualProfileCapacityError
 from ..parsing.tool_calling import ToolConfig, validate_tool_request
 from .engine import (LLM, TTS, AudioParams, CompletionOutput, SamplingParams,
                      StreamDelta, log_request_metrics)
-from .prefix_warmup import (PrefixTemplate, PrefixWarmup,
+from .prefix_warmup import (PAGE_TOKENS, CachePublicationLost, CacheReclaimed,
+                            ExactChunk, PrefixTemplate, PrefixWarmup,
                             deployment_fingerprint, prefix_template)
 
 logger = logging.getLogger("edgellm.server")
@@ -497,13 +498,26 @@ class EngineClient:
         self._closed = False
         self._warmup = None
         warmup_config = self._api_config.prefix_warmup
-        if warmup_config.enabled and self._capabilities.chat:
-            self._warmup = PrefixWarmup(warmup_config,
-                                        ids_for=self._warmup_prompt_ids,
-                                        run_chunk=self._run_warmup_request,
-                                        busy=self._has_client_requests,
-                                        deployment=deployment_fingerprint(
-                                            llm.model_dir))
+        # Under in-flight batching a client can evict a prefix's pages between, or during, warm-up requests, and the
+        # cache counters are shared, so neither the one-chunk bound nor a kept prefix can be checked.
+        inflight = getattr(llm, "_engine", None) is not None
+        if warmup_config.enabled and self._capabilities.chat and inflight:
+            logger.warning(
+                "Prefix warm-up needs the blocking runtime; it is off with "
+                "in-flight batching")
+        if warmup_config.enabled and self._capabilities.chat and not inflight:
+            exact = (warmup_config.exact_chunks
+                     and bool(getattr(llm, "supports_exact_chunks", False)))
+            self._warmup = PrefixWarmup(
+                warmup_config,
+                ids_for=self._warmup_prompt_ids,
+                run_chunk=self._run_warmup_request,
+                busy=self._has_client_requests,
+                deployment=deployment_fingerprint(llm.model_dir),
+                release_exact=self._release_exact_chunks,
+                exact_chunks=exact,
+                partial_prefixes=bool(
+                    getattr(llm, "reuses_prompt_endpoints", False)))
             self._warmup.load()
         self._warmup_requests = 0
 
@@ -566,8 +580,13 @@ class EngineClient:
         finally:
             prepared.release()
 
-    async def _run_warmup_request(self, token_ids: List[int], lora_name: str,
-                                  pin: bool) -> None:
+    async def _run_warmup_request(self,
+                                  token_ids: List[int],
+                                  lora_name: str,
+                                  pin: bool,
+                                  exact: Optional[ExactChunk] = None,
+                                  reclaims: Optional[int] = None,
+                                  cached_tokens: int = 0) -> Optional[int]:
         params = SamplingParams(temperature=0.0,
                                 max_tokens=1,
                                 lora_name=lora_name,
@@ -576,13 +595,58 @@ class EngineClient:
         prepared = await self._prepare_warmup(
             partial(self._llm._make_completion_request, token_ids, params))
         try:
+            # The blocking runtime runs one request at a time and the lease keeps client requests out, so the
+            # counters move only for this request.
+            before = await self._cache_counts()
+            if (reclaims is not None and before is not None
+                    and before[0] != reclaims):
+                raise CacheReclaimed()
             prepared.request.context_cache_pin_prefix = pin
-            await _run_sync(partial(self._llm._complete_prepared_request,
-                                    prepared.request, params,
-                                    validate_tool_request([], None, None)),
-                            executor=self._executor)
+            if exact is not None:
+                prepared.request.exact_chunk_prefix_tokens = exact.prefix_tokens
+                prepared.request.exact_chunk_prefix_id = exact.prefix_id
+                prepared.request.exact_chunk_release = exact.release
+            output = await _run_sync(partial(
+                self._llm._complete_prepared_request, prepared.request, params,
+                validate_tool_request([], None, None)),
+                                     executor=self._executor)
+            after = await self._cache_counts()
+            reused = getattr(output, "reused_prompt_tokens", None)
+            # A speculative reuse plan may replay the last cached page; less than that means the previous request's
+            # publication is gone.
+            if ((reused is not None and reused < cached_tokens - PAGE_TOKENS)
+                    or (before is not None and after is not None
+                        and after[1] > before[1])):
+                raise CachePublicationLost()
         finally:
             prepared.release()
+        return after[0] if after is not None else None
+
+    async def _cache_counts(self) -> Optional[Tuple[int, int]]:
+        """(records evicted and pages reclaimed, publications discarded at
+        once or skipped for want of a snapshot) so far, or None without a
+        context cache."""
+        read = getattr(self._llm, "get_context_cache_metrics", None)
+        metrics = (await _run_sync(read, executor=self._executor)
+                   if read is not None else None)
+        if metrics is None:
+            return None
+        reclaimed = sum(
+            int(getattr(metrics, name, 0))
+            for name in ("evicted_records", "reclaimed_base_kv_pages",
+                         "reclaimed_draft_kv_pages", "reclaimed_swa_kv_pages",
+                         "reclaimed_recurrent_snapshots",
+                         "reclaimed_partial_kv_snapshots"))
+        lost = sum(
+            int(getattr(metrics, name, 0))
+            for name in ("discarded_publications",
+                         "hybrid_snapshot_pressure_skips"))
+        return reclaimed, lost
+
+    async def _release_exact_chunks(self) -> None:
+        release = getattr(self._llm, "release_exact_chunk_history", None)
+        if release is not None:
+            await _run_sync(release, executor=self._executor)
 
     async def _prepare_warmup(self, operation) -> PreparedRequest:
         self._warmup_requests += 1
@@ -625,9 +689,8 @@ class EngineClient:
                 "tools to warm",
                 param="messages")
         key = warmup.request(template)
-        if wait:
-            await warmup.wait_warmed(key)
-        return {"prefix": key[:12], **warmup.status()}
+        outcome = await warmup.wait_warmed(key) if wait else None
+        return {"prefix": key[:12], "outcome": outcome, **warmup.status()}
 
     def _engine_error(self, error: Exception) -> ServerError:
         """The HTTP error for a native failure: by its RequestFailureKind

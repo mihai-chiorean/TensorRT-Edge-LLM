@@ -243,6 +243,16 @@ CudaGraphStats LLMInferenceRuntime::getCudaGraphStats() const
     return stats;
 }
 
+bool LLMInferenceRuntime::releaseExactChunkHistory()
+{
+    return rootRuntime().releaseExactChunkHistory();
+}
+
+bool LLMInferenceRuntime::supportsExactChunks() const
+{
+    return rootRuntime().supportsExactChunks();
+}
+
 std::optional<ContextCacheMetrics> LLMInferenceRuntime::getContextCacheMetrics() const
 {
     return rootRuntime().getContextCacheMetrics();

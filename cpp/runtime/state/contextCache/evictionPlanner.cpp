@@ -104,7 +104,11 @@ TreeEvictionPlan EvictionPlanner::planWithTree(ResourceDemand const& demand, Res
         auto const hit = std::find(evictionOrder.begin(), evictionOrder.end(), *mruRecord);
         ELLM_CHECK(hit != evictionOrder.end(), "Context cache MRU override record does not exist");
         evictionOrder.erase(hit);
-        evictionOrder.push_back(*mruRecord);
+        // The hit moves to the end of its own tier: an unpinned hit still goes before every pinned record.
+        auto const tierEnd = records.isPinned(*mruRecord) ? evictionOrder.end()
+                                                          : std::find_if(evictionOrder.begin(), evictionOrder.end(),
+                                                                [&](RecordId id) { return records.isPinned(id); });
+        evictionOrder.insert(tierEnd, *mruRecord);
     }
 
     auto const baseShort

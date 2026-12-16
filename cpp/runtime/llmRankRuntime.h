@@ -62,6 +62,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -76,6 +77,11 @@ class ChatTemplate;
 
 namespace rt
 {
+
+//! Calls edgellmExactChunkPrefill of the loaded plugin library with @p op, an EdgellmExactChunkOp
+//! (plugins/utils/exactChunkPrefill.h); -1 when the library has none.
+int64_t exactChunkPrefillCall(int32_t op, void const* owner = nullptr, uint64_t prefixId = 0, int64_t prefixTokens = 0,
+    int32_t start = 0) noexcept;
 
 class ContextCacheCoordinator;
 class ContextCacheRequest;
@@ -571,6 +577,16 @@ public:
     //! Get context-cache metrics, or nullopt when the runtime cache is disabled.
     std::optional<ContextCacheMetrics> getContextCacheMetrics() const noexcept;
 
+    //! Whether exactChunkPrefixTokens takes effect: an FP8 KV cache and a plugin library with exact chunked prefill.
+    bool supportsExactChunks() const noexcept;
+
+    //! Prefills shorter than this compute an exact chunk normally (LLMGenerationRequest::exactChunkPrefixTokens).
+    static constexpr int32_t kExactChunkMinRows{128};
+
+    //! Free the FP16 history of this runtime's exact chunked prefix (LLMGenerationRequest::exactChunkPrefixTokens);
+    //! false when the plugin library has none. Must not overlap a request.
+    bool releaseExactChunkHistory() noexcept;
+
     //! Graph counters per profile; safe to call while a request runs (the counters are atomics).
     CudaGraphStats getCudaGraphStats() const;
 
@@ -857,6 +873,11 @@ private:
     RuntimeBenchmarkOptions mBenchmarkOptions{};
     DeploymentConfig mDeployment{};                //!< Parsed base+draft configs + consolidated strategy settings
     std::unique_ptr<EngineExecutor> mBaseExecutor; //!< Base model TRT wrapper
+    //! LLMGenerationRequest::exactChunkPrefixTokens / exactChunkPrefixId of the request handleRequest runs.
+    int64_t mExactChunkPrefixTokens{0};
+    uint64_t mExactChunkPrefixId{0};
+    //! Thread whose handleRequest set the two fields above after acquiring the request guard; only it resets them.
+    std::atomic<std::thread::id> mExactChunkOwner{};
     //! Non-owning view of the draft executor, which the decoder registry owns for the runtime's lifetime.
     EngineExecutor const* mDraftExecutorView{nullptr};
     std::unique_ptr<SharedResources> mSharedResources; //!< KV caches / RoPE / LoRA / context memory

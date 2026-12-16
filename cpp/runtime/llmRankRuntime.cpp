@@ -20,6 +20,7 @@
 #include "common/bindingNames.h"
 #include "common/checkMacros.h"
 #include "common/cudaUtils.h"
+#include "common/dynamicLibrary.h"
 #include "common/identityHash.h"
 #include "common/inputLimits.h"
 #include "common/logger.h"
@@ -35,6 +36,7 @@
 #include "multimodal/common/multimodalRunner.h"
 #include "multimodal/qwen2/qwenViTRunner.h"
 #include "multimodal/qwen3/qwen3vlViTRunner.h"
+#include "plugins/utils/exactChunkPrefill.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
 #include "runtime/contextCacheRequest.h"
@@ -97,6 +99,17 @@ constexpr int64_t kBOUNDARY_FOLD_SCRATCH_ROWS{256};
 
 namespace rt
 {
+int64_t exactChunkPrefillCall(
+    int32_t op, void const* owner, uint64_t prefixId, int64_t prefixTokens, int32_t start) noexcept
+{
+    using Fn = int64_t (*)(int32_t, uint64_t, uint64_t, int64_t, int32_t);
+    auto const fn = reinterpret_cast<Fn>(getLoadedEdgellmPluginSymbol("edgellmExactChunkPrefill"));
+    return fn == nullptr ? -1 : fn(op, reinterpret_cast<uintptr_t>(owner), prefixId, prefixTokens, start);
+}
+} // namespace rt
+
+namespace rt
+{
 
 LLMRankRuntime::LLMRankRuntime(DeploymentOptions const& options, cudaStream_t stream, ParallelMapping const& mapping,
     tokenizer::Tokenizer& tokenizer, chat_template::ChatTemplate const& chatTemplate,
@@ -117,6 +130,7 @@ LLMRankRuntime::LLMRankRuntime(ModelArtifacts&& artifacts, DeploymentOptions con
 
 LLMRankRuntime::~LLMRankRuntime()
 {
+    exactChunkPrefillCall(kEdgellmExactChunkReleaseAtTeardown, this);
     if (mBoundedSwaKVPageManager != nullptr && mBoundedSwaKVPageManager->shutdown() != SwaKVCacheStatus::kOk)
     {
         LOG_ERROR("SWA KV-cache shutdown could not prove stream quiescence.");
@@ -932,6 +946,20 @@ CudaGraphStats LLMRankRuntime::getCudaGraphStats() const
         stats.draft = mDraftExecutorView->graphCounters();
     }
     return stats;
+}
+
+bool LLMRankRuntime::supportsExactChunks() const noexcept
+{
+    // The attention plugin computes exact chunks over an FP8 KV cache.
+    return !mSharedResources->cacheManagers.empty()
+        && mSharedResources->cacheManagers[0]->getKVCacheManager().getConfig().kvCacheType
+        == trt_edgellm::DataType::kFP8
+        && exactChunkPrefillCall(kEdgellmExactChunkRowsHint) >= 0;
+}
+
+bool LLMRankRuntime::releaseExactChunkHistory() noexcept
+{
+    return exactChunkPrefillCall(kEdgellmExactChunkRelease, this) == 0;
 }
 
 std::optional<ContextCacheMetrics> LLMRankRuntime::getContextCacheMetrics() const noexcept
@@ -2972,6 +3000,25 @@ bool LLMRankRuntime::handleRequest(LLMGenerationRequest const& request, LLMGener
     cudaStream_t stream, bool outputThinkerEmbeddings, TokenBroadcastFn tokenBroadcast, VisionGatherFn visionGather,
     int32_t parallelRank)
 {
+    // A request rejected as overlapping never owned the exact-chunk state, so it leaves it alone.
+    struct ExactChunkScope
+    {
+        LLMRankRuntime& runtime;
+        bool release;
+        ~ExactChunkScope()
+        {
+            if (runtime.mExactChunkOwner.load(std::memory_order_acquire) != std::this_thread::get_id())
+            {
+                return;
+            }
+            runtime.mExactChunkPrefixTokens = 0;
+            runtime.mExactChunkOwner.store(std::thread::id{}, std::memory_order_release);
+            if (release)
+            {
+                exactChunkPrefillCall(kEdgellmExactChunkRelease, &runtime);
+            }
+        }
+    } const exactChunkScope{*this, request.exactChunkPrefixTokens > 0 && request.exactChunkRelease};
     std::unique_ptr<SteppedGeneration> generation = beginGeneration(request, response, stream, outputThinkerEmbeddings,
         std::move(tokenBroadcast), std::move(visionGather), parallelRank);
     if (generation == nullptr)
@@ -3001,6 +3048,10 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     }
     auto generation
         = std::make_unique<SteppedGeneration>(mHandleRequestInProgress, mHostRaggedTokenIds, mDeviceFailure, stream);
+    mExactChunkPrefixTokens = request.exactChunkPrefixTokens;
+    mExactChunkPrefixId = request.exactChunkPrefixId;
+    mExactChunkOwner.store(
+        request.exactChunkPrefixTokens > 0 ? std::this_thread::get_id() : std::thread::id{}, std::memory_order_release);
     if (!unavailableReason().empty())
     {
         return nullptr;
@@ -5157,7 +5208,25 @@ bool LLMRankRuntime::runBaseModelPrefill(DecodingInferenceContext& context,
             = gTimer.startForward("base", prefillDims.batch, prefillDims.seqLen, prefillDims.selectLen, context.stream);
         check::check(mBaseExecutor->prepare(kPrefillProfile, prefillDims, mBaseTensorMap, context.stream),
             "Failed to prepare base model for prefill step.");
-        check::check(mBaseExecutor->execute(context.stream), "Failed to execute base model for prefill step.");
+        // Below kExactChunkMinRows rows the INT4 GEMV and the short LoRA kernels run, which no whole-prefix hint
+        // reaches; such a chunk (a prefix's tail shorter than a page) is computed normally.
+        bool const exactRequested = mExactChunkPrefixTokens > 0 && supportsExactChunks();
+        bool const exactChunk = exactRequested && activeBatchSize == 1
+            && batch.shape.physicalTokens >= kExactChunkMinRows
+            && exactChunkPrefillCall(
+                   kEdgellmExactChunkBegin, this, mExactChunkPrefixId, mExactChunkPrefixTokens, batch.pastLengths[0])
+                == 0;
+        if (exactRequested && !exactChunk && batch.shape.physicalTokens >= kExactChunkMinRows)
+        {
+            LOG_WARNING("Exact chunked prefill not applied (batch %d, start %d, prefix %lld tokens)", activeBatchSize,
+                batch.pastLengths[0], static_cast<long long>(mExactChunkPrefixTokens));
+        }
+        bool const executed = mBaseExecutor->execute(context.stream);
+        if (exactChunk)
+        {
+            exactChunkPrefillCall(kEdgellmExactChunkEnd);
+        }
+        check::check(executed, "Failed to execute base model for prefill step.");
     }
     context.completionSequences.resize(static_cast<size_t>(activeBatchSize));
     for (int32_t i = 0; i < activeBatchSize; ++i)
