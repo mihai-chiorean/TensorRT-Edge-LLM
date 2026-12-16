@@ -44,11 +44,12 @@ struct TreeEvictionPlan
 
 //! Simulates eviction across all typed resource pools without mutating them.
 //!
-//! Planning is read-only. Records are walked from LRU to MRU, simulating each cache-reference release and counting a
-//! resource as reclaimed only when its simulated cache count and real active count both reach zero. While base pages
-//! are short, a walked record that ends on an evictable tree leaf sheds that leaf, counted once as a tree page, and
-//! the commit dissolves the record; every other walked record is listed in recordVictims. This preserves shared
-//! ancestors and returns the shortest prefix of the recency order that satisfies the complete multi-pool demand.
+//! Planning is read-only. Records are walked from LRU to MRU, pinned records after all unpinned ones, simulating each
+//! cache-reference release and counting a resource as reclaimed only when its simulated cache count and real active
+//! count both reach zero. While base pages are short, a walked record that ends on an evictable tree leaf sheds that
+//! leaf, counted once as a tree page, and the commit dissolves the record; every other walked record is listed in
+//! recordVictims. This preserves shared ancestors and returns the shortest prefix of the recency order that satisfies
+//! the complete multi-pool demand.
 class EvictionPlanner
 {
 public:

@@ -51,6 +51,9 @@ struct ContextCacheConfig
     bool enabled{false};      //!< Leave the existing identity-page runtime path unchanged when false.
     int32_t maxRecords{1024}; //!< Maximum retained publication endpoints; zero keeps no reusable records.
     int32_t maxSnapshots{};   //!< Total snapshots kept on a hybrid model; zero keeps four times the max batch size.
+    //! Most distinct base KV pages that pinned records may hold. Negative keeps a quarter of the base page pool,
+    //! zero (the default) disables pinning. Pins defer eviction; they never make a request fail.
+    int32_t maxPinnedBasePages{0};
     //! Device-memory budget for encoder embedding cache (ViT/audio). Zero disables.
     int64_t encoderEmbeddingCacheBudgetBytes{256LL * 1024 * 1024};
 };

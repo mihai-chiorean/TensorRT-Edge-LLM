@@ -370,6 +370,30 @@ TEST(ContextCacheRecordStoreTests, EraseRemovesExactKeyAndLruEntry)
     EXPECT_EQ(store.lruToMru(), std::vector<RecordId>({first.id, last.id, reinserted.id}));
 }
 
+TEST(ContextCacheRecordStoreTests, EvictionOrderPutsPinnedRecordsAfterUnpinnedOnes)
+{
+    // Given three records, the oldest of them pinned
+    CacheRecordStore store(3);
+    RecordInsertResult const oldest = store.insert(makeRecord({kHASH_A}, {10}));
+    RecordInsertResult const middle = store.insert(makeRecord({kHASH_B}, {11}));
+    RecordInsertResult const newest = store.insert(makeRecord({kHASH_C}, {12}));
+    store.setPinned(oldest.id, true);
+
+    // When the eviction order is read
+    std::vector<RecordId> const order = store.evictionOrder();
+
+    // Then recency is unchanged, unpinned records come first in LRU order and the pinned one last
+    EXPECT_EQ(store.lruToMru(), std::vector<RecordId>({oldest.id, middle.id, newest.id}));
+    EXPECT_EQ(order, std::vector<RecordId>({middle.id, newest.id, oldest.id}));
+    EXPECT_EQ(store.pinnedLruToMru(), std::vector<RecordId>{oldest.id});
+
+    // And a re-inserted record does not inherit the pin of an erased one
+    CacheRecord erased = store.erase(oldest.id);
+    RecordInsertResult const reinserted = store.insert(erased);
+    EXPECT_FALSE(store.isPinned(reinserted.id));
+    EXPECT_TRUE(store.pinnedLruToMru().empty());
+}
+
 TEST(ContextCacheRecordStoreTests, BranchRecordsRetainSharedAncestorsIndependently)
 {
     CacheRecordStore store(2);

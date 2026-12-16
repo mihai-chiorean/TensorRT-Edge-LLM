@@ -165,6 +165,26 @@ entire invocation:
 `bypass` uses coordinator-managed private pages but does not look up or publish
 reusable state.
 
+## Pinned Prefixes
+
+A request can pin the prefix it publishes (`context_cache_pin_prefix` on
+`LLMGenerationRequest`). When the pool is short of pages, eviction takes every
+unpinned record, least recently used first, before any pinned one, so a pinned
+prefix survives workloads that would otherwise push it out. Pins never fail a
+request: when the unpinned records cannot free enough pages, pinned records are
+evicted too, least recently used first.
+
+`--context-cache-max-pinned-pages` (`max_pinned_pages` in the Python API) caps
+the distinct base KV pages that pinned records hold. Pages shared by several
+pinned records count once. Pinning a record past the cap releases the least
+recently used pins until the total fits; the records stay cached, unpinned.
+On the server the default, `-1`, is a quarter of the page pool, which leaves
+three quarters for live requests; `0` disables pinning. Only requests that set
+the field ask for pins, so a server pins nothing by default. In the C++
+`ContextCacheConfig`, `maxPinnedBasePages` defaults to `0` (off). `/health` reports `pinned_records`,
+`pinned_base_pages`, `pinned_base_page_limit`, `pin_releases` and
+`pinned_record_evictions` under `context_cache`.
+
 ## Configuring the Encoder Embedding Cache
 
 The encoder embedding cache is separate from KV cache reuse. A runtime with a

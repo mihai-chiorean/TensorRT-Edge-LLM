@@ -1431,7 +1431,7 @@ AdmitDecision LLMRankRuntime::GenerationSession::reserveAdmission(AdmissionInten
             // keys media runs by the same deployment-derived placeholder list.
             status = mManagedRequest->admitSequence(seed.promptTokenIds, mContext.loraCacheIdentity, mKvHeadroom,
                 prefillStart, *intent.resident, mContext.stream, intent.lookupPolicy, intent.commitPolicy,
-                mRuntime.mediaTokenIds(), seed.imageContentDigests, seed.audioBuffers);
+                mRuntime.mediaTokenIds(), seed.imageContentDigests, seed.audioBuffers, intent.pinPublishedPrefix);
         }
         catch (...)
         {
@@ -2104,7 +2104,7 @@ LLMRankRuntime::GenerationSession::AdmissionIntent LLMRankRuntime::GenerationSes
             *mRuntime.mChatTemplate, *mRuntime.mTokenizer, request, seed.promptTokenIds);
     }
     return AdmissionIntent{std::move(seed), requestId, std::nullopt, policy, request.contextCacheCommitPolicy,
-        replayTailLength, std::move(deferredMedia)};
+        request.contextCachePinPrefix, replayTailLength, std::move(deferredMedia)};
 }
 
 LLMGenerationResponse LLMRankRuntime::GenerationSession::materializeResult(

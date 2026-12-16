@@ -265,6 +265,7 @@ public:
             //! has everything that forces bypass applied (ContextCacheRequest::lookupPolicyFor).
             ContextCacheLookupPolicy lookupPolicy{ContextCacheLookupPolicy::kUseCache};
             ContextCacheCommitPolicy commitPolicy{ContextCacheCommitPolicy::kIncludingGeneratedTokens};
+            bool pinPublishedPrefix{false};
             //! The volatile generation-prompt tail a Hybrid+spec checkpoint stops before
             //! (LLMGenerationRequest::contextCacheReplayTailLength, derived from the chat template when the request
             //! asks for it).

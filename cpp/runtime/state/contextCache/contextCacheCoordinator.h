@@ -67,6 +67,8 @@ struct ContextCacheSequenceAdmission
     ContextCacheLookupPolicy lookupPolicy{ContextCacheLookupPolicy::kUseCache};
     //! Which ready endpoints the sequence publishes.
     ContextCacheCommitPolicy commitPolicy{ContextCacheCommitPolicy::kIncludingGeneratedTokens};
+    //! Pin every record this sequence publishes (ContextCacheManager::pinRecord).
+    bool pinPublishedPrefix{};
     //! Hybrid+spec replay tail length derived before cache admission.
     int32_t replayTailLength{0};
 };
@@ -400,7 +402,8 @@ private:
         std::vector<int32_t> const* extraTokensPerSlot);
     void publishSpecEndpoint(RequestHandle::Impl& request, int32_t slot, int32_t commonStateLength,
         PublicationPoint point, OptionalSwaWindowInput swaWindowState = std::nullopt);
-    void recordPublication(PublishStatus status) noexcept;
+    //! Count a publication and, when the sequence asked for it, pin the record it resolved to.
+    void recordPublication(PublishResult const& result, bool pin);
     //! Publish the frozen prefill endpoints, of every sequence or only those @p oldToNew retires.
     void publishFrozenSpecPrefill(RequestHandle::Impl& request, SwaWindowStateView const* swaWindowStates = nullptr,
         std::vector<int32_t> const* oldToNew = nullptr);

@@ -424,9 +424,9 @@ std::optional<RecordId> selectRecordLimitVictim(CacheRecordStore const& records)
         return std::nullopt;
     }
 
-    std::vector<RecordId> const lru = records.lruToMru();
-    ELLM_CHECK(!lru.empty(), "Context cache record limit enforcement found an empty LRU");
-    return lru.front();
+    std::vector<RecordId> const order = records.evictionOrder();
+    ELLM_CHECK(!order.empty(), "Context cache record limit enforcement found an empty LRU");
+    return order.front();
 }
 
 } // namespace
@@ -439,6 +439,7 @@ struct ContextCacheManager::PreparedPublication
     std::vector<ResourceId> cacheResources;
     std::optional<RecordId> recordLimitVictim;
     int32_t publishedBaseFullBlockCount{};
+    bool pinRequested{};
 };
 
 namespace
@@ -1209,7 +1210,10 @@ PublishResult ContextCacheManager::commitPreparedPublication(PreparedPublication
         }
     }
 
-    if (mRecords.maxRecords() == 0)
+    // A pinned victim means every retained record is pinned; a new record that will not be pinned goes first.
+    if (mRecords.maxRecords() == 0
+        || (publication.recordLimitVictim.has_value() && mRecords.isPinned(*publication.recordLimitVictim)
+            && !publication.pinRequested))
     {
         evictRecord(inserted.id);
     }
@@ -1372,6 +1376,7 @@ PublishResult ContextCacheManager::publish(CacheRequestLease& lease, PublishRequ
     publication.cacheResources = publication.record.resources();
     publication.recordLimitVictim = selectRecordLimitVictim(mRecords);
     publication.publishedBaseFullBlockCount = static_cast<int32_t>(publishCount);
+    publication.pinRequested = request.pinRequested;
     return commitPreparedPublication(std::move(publication));
 }
 
@@ -1443,6 +1448,7 @@ PublishResult ContextCacheManager::publishHybrid(CacheRequestLease& lease, Hybri
     publication.cacheResources = publication.record.resources();
     publication.recordLimitVictim = selectRecordLimitVictim(mRecords);
     publication.publishedBaseFullBlockCount = static_cast<int32_t>(fullBlockCount);
+    publication.pinRequested = request.pinRequested;
     return commitPreparedPublication(std::move(publication));
 }
 
@@ -1513,8 +1519,73 @@ PublishResult ContextCacheManager::publishHybridMtp(CacheRequestLease& lease, Hy
     publication.cacheResources = publication.record.resources();
     publication.recordLimitVictim = selectRecordLimitVictim(mRecords);
     publication.publishedBaseFullBlockCount = static_cast<int32_t>(fullBlockCount);
+    publication.pinRequested = request.pinRequested;
     return commitPreparedPublication(std::move(publication));
 }
+void ContextCacheManager::setPinnedBasePageLimit(int32_t pages)
+{
+    ELLM_CHECK(pages >= 0, "Context cache pinned page limit must be non-negative");
+    mPinnedBasePageLimit = pages;
+    if (pages == 0)
+    {
+        for (RecordId const id : mRecords.pinnedLruToMru())
+        {
+            mRecords.setPinned(id, false);
+        }
+        refreshPinnedCounts();
+    }
+}
+
+int32_t ContextCacheManager::pinnedBasePageLimit() const noexcept
+{
+    return mPinnedBasePageLimit;
+}
+
+bool ContextCacheManager::pinRecord(RecordId id)
+{
+    if (mPinnedBasePageLimit == 0 || !mRecords.contains(id)
+        || static_cast<int32_t>(mRecords.get(id).basePagePath.size()) > mPinnedBasePageLimit)
+    {
+        return false;
+    }
+    mRecords.setPinned(id, true);
+    refreshPinnedCounts();
+    for (RecordId const victim : mRecords.pinnedLruToMru())
+    {
+        if (mPinnedBasePages <= mPinnedBasePageLimit)
+        {
+            break;
+        }
+        mRecords.setPinned(victim, false);
+        ++mMetrics.pinReleases;
+        refreshPinnedCounts();
+    }
+    return mRecords.isPinned(id);
+}
+
+int32_t ContextCacheManager::pinnedRecordCount() const noexcept
+{
+    return mPinnedRecords;
+}
+
+int32_t ContextCacheManager::pinnedBasePageCount() const noexcept
+{
+    return mPinnedBasePages;
+}
+
+void ContextCacheManager::refreshPinnedCounts()
+{
+    std::vector<RecordId> const pinned = mRecords.pinnedLruToMru();
+    std::unordered_set<PageId> pages;
+    for (RecordId const id : pinned)
+    {
+        std::vector<PageId> const& path = mRecords.get(id).basePagePath;
+        pages.insert(path.begin(), path.end());
+    }
+    mPinnedRecords = static_cast<int32_t>(pinned.size());
+    mPinnedBasePages = static_cast<int32_t>(pages.size());
+}
+
 ResourcePools const& ContextCacheManager::pools() const noexcept
 {
     return mPools;
@@ -1570,7 +1641,13 @@ void ContextCacheManager::evictRecord(RecordId id)
     ResourceDemand const freeBefore{mPools.freeCount(ResourceType::kBaseKvPage),
         mPools.freeCount(ResourceType::kDraftKvPage), mPools.freeCount(ResourceType::kRecurrentSnapshot),
         mPools.freeCount(ResourceType::kPartialKvSnapshot), mPools.freeCount(ResourceType::kSwaKvPage)};
+    bool const wasPinned = mRecords.isPinned(id);
     CacheRecord const record = mRecords.erase(id);
+    if (wasPinned)
+    {
+        ++mMetrics.pinnedRecordEvictions;
+        refreshPinnedCounts();
+    }
     if (record.specState.has_value())
     {
         mSpecIndex.paged().erase(record);

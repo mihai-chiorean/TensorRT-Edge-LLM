@@ -280,6 +280,10 @@ struct LLMGenerationRequest
     //! Ready endpoints to retain when the context cache is enabled.
     ContextCacheCommitPolicy contextCacheCommitPolicy{ContextCacheCommitPolicy::kIncludingGeneratedTokens};
 
+    //! Pin the records this request publishes so eviction takes them only after every unpinned record, within the
+    //! deployment's pinned page limit (ContextCacheConfig::maxPinnedBasePages).
+    bool contextCachePinPrefix{false};
+
     //! Hybrid+spec boundary-replay tail length. Set to -1 to derive it with the native provider-template renderer.
     int32_t contextCacheReplayTailLength{0};
 

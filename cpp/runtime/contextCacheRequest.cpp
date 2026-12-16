@@ -311,6 +311,7 @@ std::optional<ContextCacheRequest> ContextCacheRequest::begin(ContextCacheCoordi
         sequence.resident = context.residentRefs[seqIdx];
         sequence.lookupPolicy = effectiveLookupPolicy;
         sequence.commitPolicy = commitPolicy;
+        sequence.pinPublishedPrefix = request.contextCachePinPrefix;
         sequence.replayTailLength = request.contextCacheReplayTailLength;
         admission.sequences.push_back(std::move(sequence));
     }
@@ -341,7 +342,8 @@ ContextCacheRequest::AdmitSequenceStatus ContextCacheRequest::admitSequence(std:
     std::string const& loraCacheIdentity, DecodingKvHeadroom const& headroom, int32_t& prefillStart,
     ResidentRef resident, cudaStream_t stream, ContextCacheLookupPolicy lookupPolicy,
     ContextCacheCommitPolicy commitPolicy, std::vector<int32_t> const& mediaTokenIds,
-    std::vector<Hash128> const& imageContentDigests, std::vector<audioUtils::AudioData> const& audioBuffers)
+    std::vector<Hash128> const& imageContentDigests, std::vector<audioUtils::AudioData> const& audioBuffers,
+    bool pinPublishedPrefix)
 {
     mPrefillStarts.reserve(mPrefillStarts.size() + 1);
     // A bypassed lookup hashes no media: the pages are private, so keying them costs only host time.
@@ -353,6 +355,7 @@ ContextCacheRequest::AdmitSequenceStatus ContextCacheRequest::admitSequence(std:
     admission.resident = resident;
     admission.lookupPolicy = lookupPolicy;
     admission.commitPolicy = commitPolicy;
+    admission.pinPublishedPrefix = pinPublishedPrefix;
     ContextCacheCoordinator::AdmitSequenceResult result = mCoordinator.admitSequence(mRequest, admission, headroom);
     if (result.status != ContextCacheCoordinatorStatus::kOk)
     {

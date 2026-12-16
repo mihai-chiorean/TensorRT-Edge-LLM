@@ -73,6 +73,13 @@ struct ContextCacheMetrics
     uint64_t reclaimedRecurrentSnapshots{};
     uint64_t reclaimedPartialKvSnapshots{};
     uint64_t reclaimedSwaKvPages{};
+    //! Records currently pinned and the distinct base pages they hold, against the configured limit.
+    uint64_t pinnedRecords{};
+    uint64_t pinnedBasePages{};
+    uint64_t pinnedBasePageLimit{};
+    //! Pins dropped to stay under the limit, and pinned records evicted because unpinned ones could not meet a demand.
+    uint64_t pinReleases{};
+    uint64_t pinnedRecordEvictions{};
 };
 
 } // namespace rt

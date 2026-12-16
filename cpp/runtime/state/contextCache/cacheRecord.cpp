@@ -387,6 +387,35 @@ std::vector<RecordId> CacheRecordStore::lruToMru() const
     return result;
 }
 
+void CacheRecordStore::setPinned(RecordId id, bool pinned)
+{
+    auto const record = mRecords.find(id);
+    ELLM_CHECK(record != mRecords.end(), "Context cache record ID does not exist");
+    record->second.pinned = pinned;
+}
+
+bool CacheRecordStore::isPinned(RecordId id) const
+{
+    auto const record = mRecords.find(id);
+    ELLM_CHECK(record != mRecords.end(), "Context cache record ID does not exist");
+    return record->second.pinned;
+}
+
+std::vector<RecordId> CacheRecordStore::pinnedLruToMru() const
+{
+    std::vector<RecordId> pinned = lruToMru();
+    pinned.erase(
+        std::remove_if(pinned.begin(), pinned.end(), [&](RecordId id) { return !isPinned(id); }), pinned.end());
+    return pinned;
+}
+
+std::vector<RecordId> CacheRecordStore::evictionOrder() const
+{
+    std::vector<RecordId> order = lruToMru();
+    std::stable_partition(order.begin(), order.end(), [&](RecordId id) { return !isPinned(id); });
+    return order;
+}
+
 size_t CacheRecordStore::size() const noexcept
 {
     return mRecords.size();

@@ -125,12 +125,14 @@ protected:
         EXPECT_EQ(cudaStreamDestroy(mStream), cudaSuccess);
     }
 
-    void createCoordinator(ContextCacheCoordinator::StreamSynchronizer synchronizer = {})
+    void createCoordinator(
+        ContextCacheCoordinator::StreamSynchronizer synchronizer = {}, int32_t maxPinnedBasePages = 0)
     {
         ContextCachePhysicalResources resources{*mCache, *mPageTable, nullptr, nullptr};
-        mCoordinator
-            = std::make_unique<ContextCacheCoordinator>(ContextCacheConfig{/*.enabled=*/true, /*.maxRecords=*/16},
-                mDeployment, validateContextCacheDeployment(mDeployment), resources, mStream, std::move(synchronizer));
+        ContextCacheConfig config{/*.enabled=*/true, /*.maxRecords=*/16};
+        config.maxPinnedBasePages = maxPinnedBasePages;
+        mCoordinator = std::make_unique<ContextCacheCoordinator>(config, mDeployment,
+            validateContextCacheDeployment(mDeployment), resources, mStream, std::move(synchronizer));
     }
 
     ContextCacheCoordinator::BeginRequestResult begin(std::vector<std::vector<int32_t>> const& batch,
@@ -359,6 +361,59 @@ TEST_F(ContextCacheCoordinatorTests, MetricsClassifyPlansPublicationsAndCurrentO
     EXPECT_EQ(metrics.draftKvPages.capacity, 0);
     EXPECT_EQ(metrics.recurrentSnapshots.capacity, 0);
     EXPECT_EQ(metrics.partialKvSnapshots.capacity, 0);
+}
+
+TEST_F(ContextCacheCoordinatorTests, PinRequestPinsThePublishedPrefixAndReportsIt)
+{
+    // Given the automatic pin limit, a sequence that asks for its published prefix to be pinned, and one that does not
+    ASSERT_EQ(mCoordinator->shutdown(), ContextCacheCoordinatorStatus::kOk);
+    mCoordinator.reset();
+    createCoordinator({}, -1);
+    ContextCacheBatchAdmission pinnedAdmission;
+    ContextCacheSequenceAdmission pinnedSequence{makeTokens(129), {}, {}, ResidentRef{0, 1}};
+    pinnedSequence.pinPublishedPrefix = true;
+    pinnedAdmission.sequences.push_back(std::move(pinnedSequence));
+    auto pinned = mCoordinator->beginRequest(pinnedAdmission, DecodingKvHeadroom{1, 0}, mStream);
+    ASSERT_TRUE(pinned.admission.has_value());
+
+    // When both publish their prefill
+    finalizePrefillWithLengths(*pinned.admission, {129});
+    finish(*pinned.admission);
+    std::vector<int32_t> other = makeTokens(2 * kTOKENS_PER_PAGE + 1);
+    std::reverse(other.begin(), other.end());
+    auto plain = begin({other});
+    ASSERT_TRUE(plain.admission.has_value());
+    finalizePrefillWithLengths(*plain.admission, {2 * kTOKENS_PER_PAGE + 1});
+    finish(*plain.admission);
+
+    // Then only the first record is pinned, and the metrics report it against a quarter of the pool
+    ContextCacheMetrics const metrics = mCoordinator->metrics();
+    EXPECT_EQ(metrics.currentRecords, 2U);
+    EXPECT_EQ(metrics.pinnedRecords, 1U);
+    EXPECT_EQ(metrics.pinnedBasePages, 1U);
+    EXPECT_EQ(metrics.pinnedBasePageLimit, static_cast<uint64_t>(metrics.baseKvPages.capacity / 4));
+    EXPECT_EQ(metrics.pinReleases, 0U);
+}
+
+TEST_F(ContextCacheCoordinatorTests, PinningIsOffByDefault)
+{
+    // Given the default configuration and a sequence that asks for a pin
+    ContextCacheBatchAdmission admission;
+    ContextCacheSequenceAdmission sequence{makeTokens(129), {}, {}, ResidentRef{0, 1}};
+    sequence.pinPublishedPrefix = true;
+    admission.sequences.push_back(std::move(sequence));
+    auto request = mCoordinator->beginRequest(admission, DecodingKvHeadroom{1, 0}, mStream);
+    ASSERT_TRUE(request.admission.has_value());
+
+    // When it publishes
+    finalizePrefillWithLengths(*request.admission, {129});
+    finish(*request.admission);
+
+    // Then the record is cached but not pinned
+    ContextCacheMetrics const metrics = mCoordinator->metrics();
+    EXPECT_EQ(metrics.currentRecords, 1U);
+    EXPECT_EQ(metrics.pinnedRecords, 0U);
+    EXPECT_EQ(metrics.pinnedBasePageLimit, 0U);
 }
 
 TEST_F(ContextCacheCoordinatorTests, PrefillOnlyPolicyDoesNotAttemptDecodePublication)
