@@ -46,6 +46,7 @@ static inline cudaError_t cudaLibraryUnload(cudaLibrary_t lib)
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -386,6 +387,10 @@ std::vector<Int4GemmTestConfig> buildConfigs()
         v.push_back(Int4GemmTestConfig{200, 160, 256, 16, 128, 64, 4, 1, g, 1}); // M and N residues; N % 64 != 0
         v.push_back(Int4GemmTestConfig{512, 256, 512, 16, 128, 64, 4, 1, g, 4}); // grouped-M swizzle = 4
         v.push_back(Int4GemmTestConfig{64, 128, 256, 16, 128, 64, 4, 2, g, 1});  // small low-M split-K shape
+        // Grouped M tiles with a single-tile last group: two tiles of 128 rows, and four of 64 rows with
+        // serial split-K (per-tile locks).
+        v.push_back(Int4GemmTestConfig{300, 320, 512, 128, 128, 64, 2, 1, g, 2});
+        v.push_back(Int4GemmTestConfig{300, 320, 1024, 64, 128, 64, 3, 4, g, 4});
     }
     v.push_back(Int4GemmTestConfig{200, 160, 256, 16, 128, 64, 4, 1, 64, 1}); // G64 plus M/N residues
     // A group size that is not a power of two: three K tiles per scale row.
@@ -526,6 +531,21 @@ TEST_P(Int4Fp16GemmCuteDslTest, CorrectnessVsFp32Reference)
     float const relErr = maxDiff / (refMax + 1e-8f);
 
     EXPECT_LT(relErr, 0.05f) << "relErr=" << relErr << " maxDiff=" << maxDiff << " refMax=" << refMax;
+
+    // The grouped-M width only reorders thread blocks: the same launch in the ungrouped order must give the
+    // same bits, including under serial split-K.
+    if (cfg.swizzle > 1)
+    {
+        ASSERT_CUDA_OK(cudaMemset(dC.ptr, 0, static_cast<size_t>(M) * N * sizeof(half)));
+        ASSERT_CUDA_OK(cudaMemset(dLocks.ptr, 0, static_cast<size_t>(nTiles) * sizeof(int32_t)));
+        ASSERT_EQ(launchVariant(cfg.bM, cfg.bN, cfg.bK, cfg.stages, cfg.splitK, dA.ptr, dQW.ptr, dScales.ptr, dC.ptr,
+                      dLocks.ptr, M, N, K, groupSize, /*swizzle=*/1, /*stream=*/nullptr),
+            0);
+        ASSERT_CUDA_OK(cudaDeviceSynchronize());
+        std::vector<half> hUngrouped(hC.size());
+        ASSERT_CUDA_OK(cudaMemcpy(hUngrouped.data(), dC.ptr, hUngrouped.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(std::memcmp(hC.data(), hUngrouped.data(), hC.size() * sizeof(half)), 0);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Int4Fp16GemmAllVariants, Int4Fp16GemmCuteDslTest, ::testing::ValuesIn(buildConfigs()),

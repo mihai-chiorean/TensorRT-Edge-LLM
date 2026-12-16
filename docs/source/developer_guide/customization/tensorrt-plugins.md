@@ -288,6 +288,13 @@ The choice is a function of the tactic and `M`, and `M` is part of the binding s
 graphs, so a captured graph always replays the variant chosen for its shape. The serial split-K lock buffer is sized
 at engine build for the smallest tile at the profile's largest `M`, which covers every variant.
 
+The plugin also sets the order in which the GEMM kernels issue their thread blocks (the kernels' run-time
+grouped-M width, `int4GemmMTileGroup` in `int4LiveTilePolicy.h`). With width 1 every M tile of an N tile is issued in
+turn, so the whole activation operand is read once per N tile. On the Orin NX 16 GB that order made the GEMMs take up to
+about twice as long above about 350 rows, and the plugin issues the M tiles there in groups that cover 256 rows (two tiles
+of 128 rows, four of 64); a launch of 256 rows or fewer is not affected. Other devices were not measured and keep
+width 1. The width applies to every tactic, does not change the result, and is not stored in the engine.
+
 Engines built with a timed tactic keep running that tactic. An engine built with the live-tile tactic needs a plugin
 library that knows tactic 1000.
 
