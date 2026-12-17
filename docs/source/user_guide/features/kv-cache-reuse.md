@@ -205,21 +205,30 @@ in a synthetic user message, so no user turn is ever stored, and writes them to
 `--prefix-warmup-max-prefixes` (default 4) most recently used prefixes.
 
 Warm-up runs only when no client request is running or waiting and none has
-finished in the last second. By default it computes each prefix in one
-prefill-only request and pins it, so the cached pages are the same as after a
-cold first request and greedy replies do not change. A client request that
-arrives during warm-up waits for the request in progress, which takes as long
-as a cold prefill of the prefix. `--prefix-warmup-chunk-pages N` splits the
-work into requests of N 128-token pages and bounds that wait to one of them,
-but pages computed in chunks differ in the last bits from pages computed in
-one prefill, so a few greedy replies can change.
+finished in the last second. It computes each prefix in prefill-only requests
+of `--prefix-warmup-chunk-pages` (default 1) 128-token pages and pins the
+result. A client request that arrives during warm-up waits for at most the
+request in progress. Each request after the first reads the earlier pages back
+from the KV cache, so with an FP8 KV cache the pages differ in the last bits
+from those of one prefill, and a few greedy replies can differ from a server
+that computed the prefix in one request. A cold first request differs from
+both in the same way.
+
+`--prefix-warmup-chunk-pages 0` computes each prefix in one request: the pages
+equal those of one prefill, but a client request that arrives during warm-up
+waits for the whole prefix. `--prefix-warmup-exact-chunks` keeps chunked
+requests and makes their pages equal to one prefill's: the earlier chunks' K/V
+are kept in FP16 (about 56 KiB per token on Gemma 4 E4B) until the prefix is
+done, and row-count-dependent kernel choices use the whole prefix. It applies
+to batch-1 prefills of at least 128 rows over an FP8 KV cache; `/health`
+reports `exact_chunks` as `false` where it does not apply.
 
 `POST /v1/cache/warm` takes a chat completion body and queues its shared prefix
 regardless of how often it was seen; `?wait=true` returns after it is warmed.
 `/health` reports `prefix_warmup`: `state` (`idle`, `pending`, `in_progress` or
 `done`), the prefixes kept and warmed, `tokens_warmed`, the warm-up requests
 sent and the longest of them (the most a client request waits for one), the
-last duration and the last error.
+last duration and the last error, `chunk_pages`, and `exact_chunks`.
 
 ## Configuring the Encoder Embedding Cache
 

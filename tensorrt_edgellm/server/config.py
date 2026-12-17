@@ -501,12 +501,12 @@ class PrefixWarmupConfig:
     max_prefixes: int = 4
     min_requests: int = 2
     #: Pages computed per warm-up request; 0 computes a prefix in one.
-    chunk_pages: int = 0
+    chunk_pages: int = 1
     #: Quiet time after the last client request before a warm-up request.
     idle_seconds: float = 1.0
     #: Compute the chunks of a prefix so its cache pages equal those of one
     #: request (FP16 history of earlier chunks, held while the prefix warms).
-    exact_chunks: bool = True
+    exact_chunks: bool = False
 
     def __post_init__(self) -> None:
         for name in ("max_prefixes", "min_requests"):
@@ -675,21 +675,22 @@ def create_argument_parser(
     api.add_argument(
         "--prefix-warmup-chunk-pages",
         type=_non_negative_int,
-        default=0,
+        default=1,
         help="128-token pages computed per warm-up request; a client request "
         "arriving during warm-up waits for at most one such request. 0 "
-        "computes each prefix in one request, giving the same pages as a "
-        "cold first request (default: 0).",
+        "computes each prefix in one request, so a client request may wait "
+        "for the whole prefix (default: 1).",
     )
     api.add_argument(
-        "--no-prefix-warmup-exact-chunks",
+        "--prefix-warmup-exact-chunks",
         dest="prefix_warmup_exact_chunks",
-        action="store_false",
-        help="Compute warm-up chunks as ordinary continued prefills. By "
-        "default a prefix warmed in several requests gets the same cache "
-        "pages, and so the same replies, as one request: earlier chunks' "
+        action="store_true",
+        help="Compute the chunks of a prefix so that its cache pages, and so "
+        "greedy replies, equal those of one warm-up request: earlier chunks' "
         "K/V are kept in FP16 (about 56 KiB per token on Gemma 4 E4B) until "
-        "the prefix is done. Applies to one-slot (blocking) servers.",
+        "the prefix is done. Without it, chunks are ordinary continued "
+        "prefills over the KV cache, and with an FP8 KV cache a few greedy "
+        "replies can differ. Applies to one-slot (blocking) servers.",
     )
     api.add_argument(
         "--min-request-priority",
