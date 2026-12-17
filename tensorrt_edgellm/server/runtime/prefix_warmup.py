@@ -353,9 +353,13 @@ class PrefixWarmup:
             "last_used": prefix.last_used,
             "token_ids": prefix.token_ids,
         } for prefix in self._ordered() if prefix.token_ids is not None]
-        os.makedirs(self._config.state_dir, exist_ok=True)
+        # The token ids decode to the prompts' system text: owner-only access.
+        os.makedirs(self._config.state_dir, mode=0o700, exist_ok=True)
         temporary = self.state_path + ".tmp"
-        with open(temporary, "w", encoding="utf-8") as file:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             0o600)
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
             json.dump(
                 {
                     "version": _STATE_VERSION,
