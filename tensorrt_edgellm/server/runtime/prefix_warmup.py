@@ -672,6 +672,7 @@ class PrefixWarmup:
             "last_duration_s": status.last_duration_s,
             "last_error": status.last_error,
             "candidates": status.candidates,
+            "chunk_pages": self._config.chunk_pages,
             "exact_chunks": self._exact_chunks,
             "recent": list(status.history),
         }

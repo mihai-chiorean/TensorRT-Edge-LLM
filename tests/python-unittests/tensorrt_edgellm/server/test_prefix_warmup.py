@@ -393,7 +393,7 @@ def test_cli_requires_context_reuse_for_warm_up(tmp_path):
     ])
     assert config.api.prefix_warmup == PrefixWarmupConfig(
         state_dir=str(tmp_path), chunk_pages=0)
-    assert PrefixWarmupConfig().chunk_pages == 0
+    assert PrefixWarmupConfig().chunk_pages == 1
     with pytest.raises(ServerConfigError, match="enable-context-reuse"):
         parse_server_config(["model", "--prefix-warmup-dir", str(tmp_path)])
     with pytest.raises(ServerConfigError, match="chunk_pages"):
@@ -883,14 +883,14 @@ def test_engine_client_sends_exact_chunks_when_the_engine_supports_them(
     monkeypatch.setattr(engine_client_module, "_capabilities_for",
                         _capabilities)
     sent = {}
-    for supported in (True, False):
+    for supported, requested in ((True, True), (False, True), (True, False)):
         llm = _WarmupLLM(_prefix_tokens(2))
         llm.supports_exact_chunks = supported
-        config = ApiConfig(
-            prefix_warmup=PrefixWarmupConfig(state_dir=str(tmp_path /
-                                                           str(supported)),
-                                             idle_seconds=0.0,
-                                             chunk_pages=1))
+        config = ApiConfig(prefix_warmup=PrefixWarmupConfig(
+            state_dir=str(tmp_path / f"{supported}-{requested}"),
+            idle_seconds=0.0,
+            chunk_pages=1,
+            exact_chunks=requested))
 
         async def exercise():
             client = engine_client_module.EngineClient(llm, config)
@@ -901,23 +901,28 @@ def test_engine_client_sends_exact_chunks_when_the_engine_supports_them(
                 validate_tool_request([_SYSTEM], _TOOLS),
                 SamplingParams(lora_name="tools"),
                 wait=True)
+            status = client.prefix_warmup.status()
             await client.close()
-            return result
+            return result, status
 
-        result = asyncio.run(exercise())
+        result, status = asyncio.run(exercise())
         assert result["outcome"] == warmup_module.WARMED
-        sent[supported] = llm.completed
+        sent[supported, requested] = llm.completed
+        assert status["exact_chunks"] is (supported and requested)
+        assert status["chunk_pages"] == 1
 
     # Then an engine that supports them gets the whole prefix's length and id on every request, release on the last
     total = 2 * PAGE_TOKENS + 3
     assert [(request.exact_chunk_prefix_tokens, request.exact_chunk_release)
-            for request in sent[True]] == [(total, False), (total, True)]
-    assert sent[True][0].exact_chunk_prefix_id == sent[True][
-        1].exact_chunk_prefix_id != 0
-    # And an engine that does not gets ordinary requests
-    assert not any(
-        hasattr(request, "exact_chunk_prefix_tokens")
-        for request in sent[False])
+            for request in sent[True, True]] == [(total, False), (total, True)]
+    assert sent[True, True][0].exact_chunk_prefix_id == sent[
+        True, True][1].exact_chunk_prefix_id != 0
+    # And an engine that does not, or a server without the flag, sends ordinary requests
+    for key in ((False, True), (True, False)):
+        assert len(sent[key]) == 2
+        assert not any(
+            hasattr(request, "exact_chunk_prefix_tokens")
+            for request in sent[key])
 
 
 def test_warm_endpoint_reports_a_failed_warm_up_with_500(
@@ -957,13 +962,20 @@ def test_warm_endpoint_reports_a_failed_warm_up_with_500(
     assert "engine refused" in response.json()["last_error"]
 
 
-def test_cli_turns_exact_chunks_off():
-    assert PrefixWarmupConfig().exact_chunks is True
+def test_cli_defaults_to_plain_one_page_chunks_and_turns_exact_chunks_on():
+    # Given a server started with warm-up and no chunk flags
+    config = parse_server_config(
+        ["model", "--enable-context-reuse", "--prefix-warmup-dir", "state"])
+    # Then it warms in plain one-page chunks
+    assert config.api.prefix_warmup.chunk_pages == 1
+    assert config.api.prefix_warmup.exact_chunks is False
+    assert PrefixWarmupConfig().exact_chunks is False
+    # And the flag turns exact chunks on
     config = parse_server_config([
         "model", "--enable-context-reuse", "--prefix-warmup-dir", "state",
-        "--no-prefix-warmup-exact-chunks"
+        "--prefix-warmup-exact-chunks"
     ])
-    assert config.api.prefix_warmup.exact_chunks is False
+    assert config.api.prefix_warmup.exact_chunks is True
 
 
 def test_warmup_request_checks_reclaimed_pages_while_holding_its_lease(
