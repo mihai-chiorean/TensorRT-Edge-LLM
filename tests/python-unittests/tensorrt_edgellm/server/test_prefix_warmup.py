@@ -16,6 +16,8 @@
 
 import asyncio
 import json
+import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -193,6 +195,30 @@ def test_learned_prefix_is_warmed_in_page_chunks_and_pinned_on_the_last(
     assert state["prefixes"][0]["token_ids"] == engine.prefix_ids
     assert state["prefixes"][0]["lora_name"] == "tools"
     assert "household" not in (tmp_path / STATE_FILE).read_text()
+
+
+def test_state_is_written_for_the_owner_only(tmp_path):
+    # Given a state directory that does not exist yet and a permissive umask
+    state_dir = tmp_path / "state"
+    engine = _FakeEngine(_prefix_tokens(1))
+    old_umask = os.umask(0o022)
+
+    async def exercise():
+        warmup = _warmup(state_dir, engine)
+        warmup.start()
+        for _ in range(2):
+            warmup.observe(_template([_SYSTEM]))
+        await _settle(warmup, lambda: warmup.status()["state"] == "done")
+        await warmup.stop()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        os.umask(old_umask)
+    # Then the directory and the file holding the prefix ids are owner-only
+    assert stat.S_IMODE(os.stat(state_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(state_dir / STATE_FILE).st_mode) == 0o600
+    assert json.loads((state_dir / STATE_FILE).read_text())["prefixes"]
 
 
 def test_restarted_server_warms_the_persisted_prefix_without_a_client(

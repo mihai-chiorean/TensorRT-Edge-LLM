@@ -201,7 +201,9 @@ messages, the tools and the LoRA adapter decide. After
 `--prefix-warmup-min-requests` (default 2) chat requests with the same one, the
 server derives its token ids as the common part of two renders that differ only
 in a synthetic user message, so no user turn is ever stored, and writes them to
-`prefix-warmup.json` in the directory. It keeps the
+`prefix-warmup.json` in the directory. The ids decode to the system text, so
+the file is written with mode 0600, and the directory, if the server creates
+it, with mode 0700. It keeps the
 `--prefix-warmup-max-prefixes` (default 4) most recently used prefixes.
 
 Warm-up runs only when no client request is running or waiting and none has
